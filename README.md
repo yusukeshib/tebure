@@ -6,8 +6,15 @@ line tool for AI agents.
 `tebure` estimates the lens, the rolling shutter, the camera motion and the
 depth of the scene from the video itself. There is nothing to configure.
 
-> Under development: not released yet. Build it with `cargo build --release`.
-> `ffmpeg` and `ffprobe` must be on the `PATH`.
+## Install
+
+```sh
+brew install yusukeshib/tap/tebure   # brings ffmpeg
+cargo install tebure                 # needs ffmpeg and ffprobe on the PATH
+```
+
+Binaries for macOS and Linux are on the
+[releases page](https://github.com/yusukeshib/tebure/releases).
 
 ## Use
 
@@ -51,6 +58,8 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 ## Limits
 
 - Motion blur stays in the picture.
+- Violent shake, such as walking with a long lens at night, is reduced but not
+  removed.
 - Analysis takes about three times the length of the video on an M5 Max that is
   busy with other work.
 - Tried on real footage of one camera (Fujifilm X-Pro3, 8 bit). 10 bit and uneven

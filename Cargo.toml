@@ -1,9 +1,6 @@
 [package]
 name = "tebure"
-# 0.0.0 is never released (see .github/workflows/release.yml). The first
-# working version sets a real version and removes `publish = false`.
-version = "0.0.0"
-publish = false
+version = "0.1.0"
 edition = "2024"
 description = "Video stabilization without a camera profile, as a command line tool for AI agents"
 license = "MIT OR Apache-2.0"
