@@ -1,16 +1,59 @@
 # tebure
 
-Video stabilization without a camera profile, as a command line tool for AI agents.
+Video stabilization and lens correction without a camera profile, as a command
+line tool for AI agents.
 
-Under development. There is no working command and no release yet.
+`tebure` estimates the lens, the rolling shutter, the camera motion and the
+depth of the scene from the video itself. There is nothing to configure.
 
-## Release
+> Under development: not released yet. Build it with `cargo build --release`.
+> `ffmpeg` and `ffprobe` must be on the `PATH`.
 
-Set `version` in `Cargo.toml` and merge to `main`. The release workflow builds
-the binaries, publishes to crates.io, creates the tag and GitHub release, and
-updates the Homebrew formula. Version `0.0.0` is never released. Running the
-workflow by hand on an unreleasable version only builds the binaries.
+## Use
+
+```sh
+tebure correct input.mov --output output.mov
+```
+
+In two steps, to look at the result first or to try several settings on one
+analysis:
+
+```sh
+tebure analyze input.mov --output motion.json
+tebure preview input.mov --motion motion.json --output sheet.png
+tebure render  input.mov --motion motion.json --output output.mov
+```
+
+`preview` shows the result beside the source with the crop boundary drawn on it,
+as a sheet of frames (`.png`) or a video (`.mp4`).
+
+| Option | Effect |
+|---|---|
+| `--stabilize smooth\|lock\|off` | smooth the movement, hold still, or leave it |
+| `--lens keep\|rectilinear` | keep the look of the lens, or straighten lines |
+| `--smoothness`, `--lock-at` | smoothing time, or the moment to hold |
+| `--max-crop`, `--border crop\|black`, `--zoom fixed\|dynamic` | how much picture to give up |
+| `--start`, `--duration`, `--size`, `--codec`, `--quality`, `--audio` | part and format of the output |
+| `--focal-px`, `--readout-ms`, `--ignore-region` | tell what you know instead of estimating it |
+
+## For agents
+
+- One JSON result on stdout; progress on stderr. `--report` also writes the
+  values of every frame.
+- Exit codes: 0 done, 2 wrong usage, 3 unreadable input, 4 no trustworthy result,
+  5 output failed. Nothing is written unless the exit code is 0.
+- Only the named files are written, and existing files only with `--overwrite`.
+- The estimate is checked against the footage. Where it does not steady the
+  picture (`weak_frames`), the correction fades out; when that is most of the
+  video, the exit code is 4.
+- Size, frame times, bit depth, colour tags, metadata and audio are kept.
+
+## Limits
+
+- Motion blur stays in the picture.
+- Analysis takes about eight times the length of the video on an Apple laptop.
+- Interlaced video, non-square pixels, RGB and alpha are refused.
 
 ## License
 
-MIT or Apache-2.0, at your option.
+MIT OR Apache-2.0

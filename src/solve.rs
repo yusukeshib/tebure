@@ -71,8 +71,8 @@ pub struct Solution {
     pub translation: bool,
     /// Cost without translation over the cost with it.
     pub gain: f64,
-    /// Focal length from the first and the second half of the clip alone.
-    pub halves: [f64; 2],
+    /// Cost with a focal length 10% shorter and longer over the best cost.
+    pub firm: [f64; 2],
     /// Robust cost of every start, with its focal length.
     pub starts: Vec<(f64, f64)>,
 }
@@ -854,30 +854,27 @@ pub fn solve(
     } else {
         pb.translation = true;
     }
-    // The two halves of the clip see different motion and scenery; a lens that
-    // is really observed comes out the same from both.
-    let mid = frames / 2;
-    let halves = std::thread::scope(|sc| {
-        let f = |first: bool| {
+    // How much worse the fit becomes with a focal length 10% off.
+    let base = pb.cost(&s);
+    let firm = std::thread::scope(|sc| {
+        let f = |k: f64| {
             let (pb, s) = (&pb, &s);
             move || {
-                let mut h = Problem {
+                let h = Problem {
                     keep: pb.keep.clone(),
+                    known: Known {
+                        focal: Some(s.lens.f * k),
+                        ..pb.known
+                    },
                     ..*pb
                 };
-                for (k, t) in h.keep.iter_mut().zip(tracks) {
-                    *k &= if first {
-                        t[t.len() - 1].frame < mid
-                    } else {
-                        t[0].frame >= mid
-                    };
-                }
                 let mut s = s.clone();
-                h.run(&mut s, 40);
-                s.lens.f
+                s.lens.f *= k;
+                h.run(&mut s, 60);
+                h.cost(&s) / base
             }
         };
-        let (a, b) = (sc.spawn(f(true)), sc.spawn(f(false)));
+        let (a, b) = (sc.spawn(f(1.0 / 1.1)), sc.spawn(f(1.1)));
         [a.join().unwrap(), b.join().unwrap()]
     });
     let var = (med / 1.177).powi(2);
@@ -925,7 +922,7 @@ pub fn solve(
         converged,
         translation: pb.translation,
         gain,
-        halves,
+        firm,
         starts: summary,
     })
 }

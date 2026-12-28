@@ -545,8 +545,7 @@ fn estimates(m: &MotionFile, info: &Info) -> Value {
                 let weak = q.support.iter().filter(|&&x| x < 0.5).count();
                 v["weak_frames"] = weak.into();
                 v["focal_px"] = round(q.lens.f * k).into();
-                v["focal_px_halves"] = s.halves.map(|f| round(f * k)).into();
-                v["lens_reliable"] = s.lens_known().into();
+                v["lens_reliable"] = s.lens_known.into();
                 v["readout_ms"] = round(q.readout / q.fps * 1000.0).into();
                 v["depth"] = q.points.iter().any(|p| p.rho > 0.0).into();
             }
@@ -578,12 +577,12 @@ fn plan(m: &MotionFile, info: &Info, l: &Look, canvas: (usize, usize)) -> Res<Pl
             warps.push(None);
             continue;
         };
-        if l.lens == LensLook::Rectilinear && !s.lens_known() {
-            return Err(Fail::Untrusted(format!(
-                "the lens is not known well enough for --lens rectilinear \
-                 (focal length {:.0} or {:.0} analysis px); pass --focal-px to analyze if you know it",
-                s.halves[0], s.halves[1]
-            )));
+        if l.lens == LensLook::Rectilinear && !s.lens_known {
+            return Err(Fail::Untrusted(
+                "the footage does not show the lens well enough for --lens rectilinear; \
+                 if you know the focal length, pass --focal-px"
+                    .into(),
+            ));
         }
         if l.warp == Method::Depth && q.points.iter().all(|p| p.rho == 0.0) {
             return Err(Fail::Untrusted(

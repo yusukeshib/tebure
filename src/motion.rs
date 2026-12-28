@@ -48,21 +48,14 @@ pub struct Shot {
     pub frames: usize,
     /// Missing when the camera motion could not be estimated.
     pub motion: Option<Motion>,
-    /// Focal length from each half of the shot alone, analysis px.
-    pub halves: [f64; 2],
+    /// Whether the lens is known well enough to change its look.
+    pub lens_known: bool,
 }
 
-impl Shot {
-    /// Whether the lens is known well enough to change its look: both halves of
-    /// the shot must agree. Below two seconds they agree by chance.
-    pub fn lens_known(&self) -> bool {
-        let same = (self.halves[0] / self.halves[1]).ln().abs() < 0.1;
-        self.motion
-            .as_ref()
-            .is_some_and(|m| self.frames as f64 > 2.0 * m.fps)
-            && same
-    }
-}
+/// Smallest rise of the cost with a focal length 10% off that shows the tracks
+/// determine the lens. On test footage it was above 1.03 where the estimate was
+/// right and at most 1.004 where it was wrong or right by luck.
+const FIRM: f64 = 1.02;
 
 impl MotionFile {
     /// Share of all frames with a usable estimate.
@@ -148,7 +141,7 @@ fn shot(
         first: a,
         frames: b - a,
         motion: None,
-        halves: [0.0; 2],
+        lens_known: false,
     };
     if b - a < MIN_SHOT {
         return shot;
@@ -193,6 +186,6 @@ fn shot(
     if m.supported() > 0.0 {
         shot.motion = Some(m);
     }
-    shot.halves = s.halves;
+    shot.lens_known = known.focal.is_some() || s.firm.iter().all(|&x| x > FIRM);
     shot
 }
