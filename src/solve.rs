@@ -12,9 +12,16 @@ const MAX_SPAN: usize = 90;
 const MIN_TRACK: usize = 6;
 /// Cost ratio above which translation and depth are kept.
 const MIN_GAIN: f64 = 1.3;
+/// Relative cost change that ends the final fit.
+const FINE: f64 = 1e-5;
+/// Smallest rise of the cost with a focal length 10% off that shows the tracks
+/// determine the lens. On test footage it was at least 1.03 where the estimate
+/// was right and at most 1.006 where it was wrong or right by luck.
+pub const FIRM: f64 = 1.01;
 /// lens (ln f, k1, k2) and readout
 const GLOBALS: usize = 4;
 
+#[derive(Clone, Copy)]
 pub struct Obs {
     pub frame: usize,
     pub p: Vector2<f64>,
@@ -212,6 +219,28 @@ impl State {
         out
     }
 
+    /// The state `k` times as far from here as `o`.
+    fn toward(&self, o: &State, k: f64) -> State {
+        let mix = |a: f64, b: f64| a + (b - a) * k;
+        let (a, b) = (&self.lens, &o.lens);
+        let mut n = o.clone();
+        n.lens.f = mix(a.f.ln(), b.f.ln()).exp();
+        n.lens.k1 = mix(a.k1, b.k1);
+        n.lens.k2 = mix(a.k2, b.k2);
+        n.readout = mix(self.readout, o.readout).clamp(-1.0, 1.0);
+        for (n, a) in n.r.iter_mut().zip(&self.r) {
+            *n = a * exp(&(log(&(a.transpose() * *n)) * k));
+        }
+        for (n, a) in n.c.iter_mut().zip(&self.c) {
+            *n = a + (*n - a) * k;
+        }
+        for (n, a) in n.pts.iter_mut().zip(&self.pts) {
+            n.dir = (a.dir + (n.dir - a.dir) * k).normalize();
+            n.lr = mix(a.lr, n.lr).clamp(-12.0, 6.0);
+        }
+        n
+    }
+
     /// Measure every point from the camera position at its first observation.
     fn reanchor(&mut self, tracks: &[Vec<Obs>]) {
         for (p, t) in self.pts.iter_mut().zip(tracks) {
@@ -278,6 +307,109 @@ impl System {
         self.corner += o.corner;
         self.rhs_g += o.rhs_g;
     }
+    /// Replace the band by its Cholesky factor, block by block.
+    fn factor(&mut self) -> Option<()> {
+        const B: usize = 48;
+        let (n, w) = (self.n, self.w);
+        // Entry (i, j) is at i * w + w + j: a plain matrix with row stride w, of
+        // which only the entries in the band may be touched.
+        let at = |i: usize, j: usize| i * w + w + j;
+        let mut panel = vec![0.0; (w + 1) * B];
+        let mut square = [0.0; B * B];
+        for k in (0..n).step_by(B) {
+            let e = (k + B).min(n);
+            for i in k..e {
+                let lo = k.max(i.saturating_sub(w));
+                let (done, cur) = self.band.split_at_mut(at(i, lo));
+                for j in lo..=i {
+                    let from = lo.max(j.saturating_sub(w));
+                    let v = if j == i {
+                        cur[i - lo] - dot(&cur[from - lo..i - lo], &cur[from - lo..i - lo])
+                    } else {
+                        let row = &done[at(j, from)..=at(j, j)];
+                        (cur[j - lo] - dot(&cur[from - lo..j - lo], &row[..j - from]))
+                            / row[j - from]
+                    };
+                    cur[j - lo] = v;
+                }
+                let v = cur[i - lo];
+                if v.is_nan() || v <= 0.0 {
+                    return None;
+                }
+                cur[i - lo] = v.sqrt();
+            }
+            let end = (e + w).min(n);
+            for i in e..end {
+                let x = &mut panel[(i - e) * B..(i - e + 1) * B];
+                x.fill(0.0);
+                let lo = k.max(i.saturating_sub(w));
+                if lo >= e {
+                    continue;
+                }
+                x[lo - k..e - k].copy_from_slice(&self.band[at(i, lo)..at(i, e)]);
+                for j in lo..e {
+                    let from = lo.max(j.saturating_sub(w));
+                    let row = &self.band[at(j, from)..=at(j, j)];
+                    x[j - k] =
+                        (x[j - k] - dot(&x[from - k..j - k], &row[..j - from])) / row[j - from];
+                }
+                self.band[at(i, lo)..at(i, e)].copy_from_slice(&x[lo - k..e - k]);
+            }
+            for c in (e..end).step_by(B) {
+                let f = (c + B).min(end);
+                let right = panel[(c - e) * B..].as_ptr();
+                // SAFETY: the operands are rows c..end and c..f of `panel`. The
+                // first product fills `square`; the second one changes the
+                // entries (f..end, c..f), which are all inside the band.
+                unsafe {
+                    let b = B as isize;
+                    matrixmultiply::dgemm(
+                        f - c,
+                        B,
+                        f - c,
+                        1.0,
+                        right,
+                        b,
+                        1,
+                        right,
+                        1,
+                        b,
+                        0.0,
+                        square.as_mut_ptr(),
+                        b,
+                        1,
+                    );
+                    if f < end {
+                        assert!(at(end - 1, f - 1) < self.band.len());
+                        matrixmultiply::dgemm(
+                            end - f,
+                            B,
+                            f - c,
+                            -1.0,
+                            panel[(f - e) * B..].as_ptr(),
+                            b,
+                            1,
+                            right,
+                            1,
+                            b,
+                            1.0,
+                            self.band[at(f, c)..].as_mut_ptr(),
+                            w as isize,
+                            1,
+                        );
+                    }
+                }
+                for i in c..f {
+                    let row = &mut self.band[at(i, c)..=at(i, i)];
+                    for (x, y) in row.iter_mut().zip(&square[(i - c) * B..]) {
+                        *x -= y;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
     /// Solve in place; returns the steps and the inverse of the global block.
     #[allow(clippy::type_complexity)]
     fn solve(
@@ -287,22 +419,12 @@ impl System {
         SMatrix<f64, GLOBALS, 1>,
         SMatrix<f64, GLOBALS, GLOBALS>,
     )> {
+        self.factor()?;
         let (n, w) = (self.n, self.w);
         let s = w + 1;
         for i in 0..n {
             let lo = i.saturating_sub(w);
-            let (done, cur) = self.band.split_at_mut(i * s);
-            for j in lo..i {
-                let k0 = lo.max(j.saturating_sub(w));
-                let rj = &done[j * s..j * s + s];
-                let v = cur[w + j - i] - dot(&cur[w + k0 - i..w + j - i], &rj[w + k0 - j..w]);
-                cur[w + j - i] = v / rj[w];
-            }
-            let v = cur[w] - dot(&cur[w + lo - i..w], &cur[w + lo - i..w]);
-            if v.is_nan() || v <= 0.0 {
-                return None;
-            }
-            cur[w] = v.sqrt();
+            let cur = &self.band[i * s..(i + 1) * s];
             for j in lo..i {
                 let l = cur[w + j - i];
                 self.rhs[i] -= l * self.rhs[j];
@@ -344,6 +466,10 @@ struct Problem<'a> {
     translation: bool,
     width: f64,
     known: Known,
+    /// Relative cost change that counts as converged.
+    tol: f64,
+    /// Stop below this cost.
+    enough: f64,
 }
 
 /// Values the caller knows; the rest is estimated.
@@ -368,6 +494,11 @@ const P_ROT_ACC: f64 = 50.0;
 const P_POS_ACC: f64 = 3.0;
 
 impl Problem<'_> {
+    /// Unknowns per frame.
+    fn dof(&self) -> usize {
+        if self.translation { 6 } else { 3 }
+    }
+
     fn active(&self) -> Vec<usize> {
         (0..self.tracks.len()).filter(|&j| self.keep[j]).collect()
     }
@@ -427,7 +558,12 @@ impl Problem<'_> {
         let n = s.r.len();
         let seg = s.segments();
         let act = self.active();
-        let w = 6 * (MAX_SPAN + 4) - 1;
+        let dof = self.dof();
+        let span = |&j: &usize| {
+            let t = &self.tracks[j];
+            t[t.len() - 1].frame - t[0].frame + 5
+        };
+        let w = dof * act.iter().map(span).max()? - 1;
         let threads = std::thread::available_parallelism()
             .map_or(4, |x| x.get())
             .min(8);
@@ -437,7 +573,7 @@ impl Problem<'_> {
                 .map(|t| {
                     let (seg, act) = (&seg, &act);
                     sc.spawn(move || {
-                        let mut sys = System::new(6 * n, w);
+                        let mut sys = System::new(dof * n, w);
                         let mut el = Vec::new();
                         for &j in act.iter().skip(t).step_by(threads) {
                             el.extend(self.eliminate(s, seg, j, lambda, &mut sys));
@@ -456,15 +592,16 @@ impl Problem<'_> {
         }
         for i in 1..n - 1 {
             let (ra, ca) = Self::accel(s, i);
-            for (off, e, wt) in [(0, ra, P_ROT_ACC), (3, ca, P_POS_ACC)] {
+            let both = [(0, ra, P_ROT_ACC), (3, ca, P_POS_ACC)];
+            for (off, e, wt) in both.into_iter().take(dof / 3) {
                 let k = [(i - 1, wt), (i, -2.0 * wt), (i + 1, wt)];
                 for a in 0..3 {
                     for (x, &(fi, wi)) in k.iter().enumerate() {
-                        let r = 6 * fi + off + a;
+                        let r = dof * fi + off + a;
                         sys.rhs[r] -= wi * e[a];
                         sys.diag[r] += wi * wi;
                         for &(fj, wj) in &k[..=x] {
-                            *sys.at(r, 6 * fj + off + a) += wi * wj;
+                            *sys.at(r, dof * fj + off + a) += wi * wj;
                         }
                     }
                 }
@@ -473,10 +610,9 @@ impl Problem<'_> {
         let (ge, gj) = self.global_prior(s);
         sys.corner += gj.transpose() * gj;
         sys.rhs_g -= gj.transpose() * ge;
-        for i in 0..6 * n {
-            // gauge: first pose fixed; rotation-only mode fixes every position
-            let fixed = i < 6 || (!self.translation && i % 6 >= 3);
-            let d = if fixed {
+        for i in 0..dof * n {
+            // gauge: first pose fixed
+            let d = if i < dof {
                 1e12
             } else {
                 lambda * sys.diag[i] + 1e-9
@@ -490,14 +626,17 @@ impl Problem<'_> {
         o.lens.k2 += xg[2];
         o.readout = (s.readout + xg[3]).clamp(-1.0, 1.0);
         for i in 0..n {
-            o.r[i] *= exp(&V3::from_column_slice(&x[6 * i..6 * i + 3]));
-            o.c[i] += V3::from_column_slice(&x[6 * i + 3..6 * i + 6]);
+            let x = &x[dof * i..dof * (i + 1)];
+            o.r[i] *= exp(&V3::from_column_slice(&x[..3]));
+            if self.translation {
+                o.c[i] += V3::from_column_slice(&x[3..]);
+            }
         }
         for (j, lo, wm, vi, b) in elim {
             let mut r = b;
             let m = wm.len() - GLOBALS;
             for (k, row) in wm.iter().enumerate() {
-                let v = if k < m { x[6 * lo + k] } else { xg[k - m] };
+                let v = if k < m { x[dof * lo + k] } else { xg[k - m] };
                 for a in 0..3 {
                     r[a] -= row[a] * v;
                 }
@@ -525,7 +664,8 @@ impl Problem<'_> {
         let t = &self.tracks[j];
         let lo = t[0].frame.saturating_sub(2);
         let hi = (t[t.len() - 1].frame + 2).min(n - 1);
-        let m = 6 * (hi - lo + 1);
+        let dof = self.dof();
+        let m = dof * (hi - lo + 1);
         let mut wm = vec![[0.0; 3]; m + GLOBALS];
         let mut v = M3::zeros();
         let mut b = V3::zeros();
@@ -535,9 +675,6 @@ impl Problem<'_> {
             let wt = 1.0 / (1.0 + q.e.norm_squared() / s2);
             if !self.translation {
                 q.pt.set_column(2, &Vector2::zeros());
-                for p in &mut q.pose {
-                    p.fixed_view_mut::<2, 3>(0, 3).fill(0.0);
-                }
             }
             v += q.pt.transpose() * q.pt * wt;
             b -= q.pt.transpose() * q.e * wt;
@@ -550,12 +687,12 @@ impl Problem<'_> {
                 }
             }
             for a in 0..4 {
-                let ia = 6 * q.knots[a];
+                let ia = dof * q.knots[a];
                 let jt = q.pose[a].transpose() * wt;
                 let (jw, je, jg) = (jt * q.pt, jt * q.e, jt * q.glob);
-                for r in 0..6 {
+                for r in 0..dof {
                     for c in 0..3 {
-                        wm[ia - 6 * lo + r][c] += jw[(r, c)];
+                        wm[ia - dof * lo + r][c] += jw[(r, c)];
                     }
                     sys.rhs[ia + r] -= je[r];
                     for g in 0..GLOBALS {
@@ -563,10 +700,10 @@ impl Problem<'_> {
                     }
                 }
                 for c in 0..4 {
-                    let ic = 6 * q.knots[c];
+                    let ic = dof * q.knots[c];
                     let h = jt * q.pose[c];
-                    for r in 0..6 {
-                        for k in 0..6 {
+                    for r in 0..dof {
+                        for k in 0..dof {
                             if ic + k <= ia + r {
                                 *sys.at(ia + r, ic + k) += h[(r, k)];
                             }
@@ -588,11 +725,14 @@ impl Problem<'_> {
             .iter()
             .map(|r| (vi * V3::from_column_slice(r)).into())
             .collect();
-        let base = 6 * lo;
+        let base = dof * lo;
+        let [w0, w1, w2]: [Vec<f64>; 3] =
+            std::array::from_fn(|a| wm.iter().map(|r| r[a]).collect());
         for (i, yi) in y[..m].iter().enumerate() {
             let row = (base + i) * (sys.w + 1) + sys.w - i;
-            for (x, r) in sys.band[row..=row + i].iter_mut().zip(&wm) {
-                *x -= yi[0] * r[0] + yi[1] * r[1] + yi[2] * r[2];
+            let row = &mut sys.band[row..=row + i];
+            for (((x, a), b), c) in row.iter_mut().zip(&w0).zip(&w1).zip(&w2) {
+                *x -= yi[0] * a + yi[1] * b + yi[2] * c;
             }
             sys.rhs[base + i] -= yi[0] * b.x + yi[1] * b.y + yi[2] * b.z;
             for g in 0..GLOBALS {
@@ -617,13 +757,29 @@ impl Problem<'_> {
         for it in 1..=max {
             let next = self.step(s, lambda).map(|(o, _)| (self.cost(&o), o));
             match next {
-                Some((c, o)) if c < cost => {
-                    small = if cost - c < 1e-5 * cost { small + 1 } else { 0 };
+                Some((mut c, mut o)) if c < cost => {
+                    // Robust weights make the steps too short along flat valleys:
+                    // go further the same way while that helps.
+                    let mut far = 2.0;
+                    while lambda < 1e-3 && far < 100.0 {
+                        let p = s.toward(&o, 2.0);
+                        let d = self.cost(&p);
+                        if d >= c {
+                            break;
+                        }
+                        (c, o) = (d, p);
+                        far *= 2.0;
+                    }
+                    small = if cost - c < self.tol * cost {
+                        small + 1
+                    } else {
+                        0
+                    };
                     cost = c;
                     *s = o;
                     lambda = (lambda * 0.2).max(1e-10);
                     grow = 4.0;
-                    if small >= 2 {
+                    if small >= 2 || cost < self.enough {
                         return (cost, it, true);
                     }
                 }
@@ -770,29 +926,54 @@ pub fn solve(
         mk(half / 60f64.to_radians(), 0.0, 0.0),
     ];
     let unit = width.max(height) / 1920.0;
-    let start = |lens: Lens| {
-        let mut pb = Problem {
-            tracks,
-            keep: vec![true; tracks.len()],
-            height,
-            scale: 3.0 * unit,
-            translation: false,
-            width,
-            known,
+    // The search over starts only has to find the right minimum. It needs the
+    // long tracks for that: with short ones real footage ends in wrong minima.
+    let search = |translation: bool| Problem {
+        tracks,
+        keep: vec![true; tracks.len()],
+        height,
+        scale: 3.0 * unit,
+        translation,
+        width,
+        known,
+        tol: 3e-4,
+        enough: 0.0,
+    };
+    let turned: Vec<_> = std::thread::scope(|sc| {
+        let hs = starts.map(|lens| {
+            let search = &search;
+            sc.spawn(move || {
+                let mut s = initial(tracks, frames, lens);
+                s.readout = known.readout.unwrap_or(s.readout);
+                let (cost, it, _) = search(false).run(&mut s, 40);
+                (cost, s, it)
+            })
+        });
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut distinct: Vec<(f64, State, usize)> = Vec::new();
+    for t in turned {
+        let same = |o: &(f64, State, usize)| {
+            let (a, b) = (&o.1.lens, &t.1.lens);
+            (a.f / b.f).ln().abs() < 0.02
+                && (a.k1 - b.k1).abs() < 0.02
+                && (a.k2 - b.k2).abs() < 0.02
+                && (o.0 / t.0).ln().abs() < 0.01
         };
-        let mut s = initial(tracks, frames, lens);
-        s.readout = known.readout.unwrap_or(s.readout);
-        let (_, a, _) = pb.run(&mut s, 40);
+        if !distinct.iter().any(same) {
+            distinct.push(t);
+        }
+    }
+    let deepen = |(_, mut s, a): (f64, State, usize)| {
+        let pb = search(true);
         // Break the symmetry between depth and translation.
         for (j, p) in s.pts.iter_mut().enumerate() {
             p.lr = 0.1 * ((j as f64 * 0.618_034).fract() - 0.5);
         }
-        pb.translation = true;
-        let rotation_only = s.clone();
+        let mut t = s.clone();
         let (cost, b, _) = pb.run(&mut s, 60);
         // Near and far swapped with the opposite translation explains a long
         // lens almost as well (depth reversal), and descent cannot cross over.
-        let mut t = rotation_only;
         let mean = s.pts.iter().map(|p| p.lr).sum::<f64>() / s.pts.len() as f64;
         for (p, q) in t.pts.iter_mut().zip(&s.pts) {
             p.lr = (mean - q.lr).clamp(-3.0, 3.0);
@@ -804,7 +985,10 @@ pub fn solve(
         [(cost, s, a + b), (cost2, t, b2)]
     };
     let mut runs: Vec<_> = std::thread::scope(|sc| {
-        let hs = starts.map(|l| sc.spawn(move || start(l)));
+        let hs: Vec<_> = distinct
+            .into_iter()
+            .map(|d| sc.spawn(|| deepen(d)))
+            .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     let summary = runs.iter().map(|r| (r.1.lens.f, r.0)).collect();
@@ -818,22 +1002,32 @@ pub fn solve(
         translation: true,
         width,
         known,
+        tol: 1e-4,
+        enough: 0.0,
     };
     let (mut converged, mut med, mut cost) = (false, 0.0, 0.0);
-    for _ in 0..4 {
+    for _ in 0..5 {
         let e = pb.track_errors(&s);
         med = median(pb.active().iter().map(|&j| e[j]).collect());
         let keep: Vec<bool> = e.iter().map(|&x| x < (4.0 * med).max(0.3 * unit)).collect();
-        let same = keep == pb.keep;
+        let changed = keep.iter().zip(&pb.keep).filter(|(a, b)| a != b).count();
+        let same = changed <= keep.len() / 100;
         pb.keep = keep;
         pb.scale = (2.0 * med).max(0.1 * unit);
         s.reanchor(tracks);
+        let before = pb.cost(&s);
         let (c, it, ok) = pb.run(&mut s, 100);
         cost = c;
         iterations += it;
         converged = ok;
-        if same && ok {
-            break;
+        // Finish the fit only when it no longer changes which tracks take part.
+        // A lens the footage barely shows can creep along a flat valley for ever.
+        let creeping = before - c < 0.05 * c;
+        if same && (ok || creeping) {
+            if pb.tol == FINE || !ok {
+                break;
+            }
+            pb.tol = FINE;
         }
     }
     // Translation and depth absorb lens errors when the camera only rotates, so
@@ -845,12 +1039,18 @@ pub fn solve(
         p.lr = 0.0;
     }
     pb.translation = false;
+    pb.enough = MIN_GAIN * cost;
+    pb.tol = FINE;
     let (rot_cost, it, ok) = pb.run(&mut q, 100);
+    pb.enough = 0.0;
     iterations += it;
     let gain = rot_cost / cost;
     if gain < MIN_GAIN {
         s = q;
         converged = ok;
+        let (_, it, ok) = pb.run(&mut s, 100);
+        iterations += it;
+        converged &= ok;
     } else {
         pb.translation = true;
     }
@@ -866,6 +1066,9 @@ pub fn solve(
                         focal: Some(s.lens.f * k),
                         ..pb.known
                     },
+                    // Below this the answer is no, however far it can go.
+                    enough: FIRM * base,
+                    tol: 1e-4,
                     ..*pb
                 };
                 let mut s = s.clone();

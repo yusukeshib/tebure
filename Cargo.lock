@@ -374,6 +374,7 @@ name = "tebure"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "matrixmultiply",
  "nalgebra",
  "serde",
  "serde_json",

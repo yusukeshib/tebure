@@ -1,5 +1,5 @@
 //! Analysis of a video into a motion file.
-use crate::solve::{Known, Obs, solve, split};
+use crate::solve::{FIRM, Known, Obs, solve, split};
 use crate::track::Tracker;
 use crate::video::{Format, Info, Reader, Span};
 use crate::warp::Motion;
@@ -51,11 +51,6 @@ pub struct Shot {
     /// Whether the lens is known well enough to change its look.
     pub lens_known: bool,
 }
-
-/// Smallest rise of the cost with a focal length 10% off that shows the tracks
-/// determine the lens. On test footage it was above 1.03 where the estimate was
-/// right and at most 1.004 where it was wrong or right by luck.
-const FIRM: f64 = 1.02;
 
 impl MotionFile {
     /// Share of all frames with a usable estimate.

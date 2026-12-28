@@ -51,7 +51,11 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 ## Limits
 
 - Motion blur stays in the picture.
-- Analysis takes about eight times the length of the video on an Apple laptop.
+- Analysis takes about three times the length of the video on an M5 Max that is
+  busy with other work.
+- Tried on real footage of one camera (Fujifilm X-Pro3, 8 bit). 10 bit and uneven
+  frame times are covered by synthetic tests only; phone and HDR footage are not
+  tried yet.
 - Interlaced video, non-square pixels, RGB and alpha are refused.
 
 ## Release

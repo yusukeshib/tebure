@@ -22,81 +22,80 @@ type P2 = Vector2<f32>;
 struct Level {
     w: usize,
     h: usize,
-    /// Intensity and its x and y derivatives.
-    d: Vec<[f32; 3]>,
+    g: Vec<f32>,
 }
 
-impl Level {
-    fn new(w: usize, h: usize, g: &[f32]) -> Self {
-        let mut d = vec![[0.0; 3]; w * h];
-        for y in 0..h {
-            let (u, v) = (y.saturating_sub(1) * w, (y + 1).min(h - 1) * w);
-            let m = y * w;
-            for x in 0..w {
-                let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                let gx = 3.0 * (g[u + r] - g[u + l] + g[v + r] - g[v + l])
-                    + 10.0 * (g[m + r] - g[m + l]);
-                let gy = 3.0 * (g[v + l] - g[u + l] + g[v + r] - g[u + r])
-                    + 10.0 * (g[v + x] - g[u + x]);
-                d[m + x] = [g[m + x], gx / 32.0, gy / 32.0];
-            }
-        }
-        Level { w, h, d }
-    }
+/// Side of the matching window, and of the patch its derivatives need.
+const N: usize = (2 * R + 1) as usize;
+const M: usize = N + 2;
 
+impl Level {
     fn inside(&self, p: &P2) -> bool {
         p.x >= 0.0 && p.y >= 0.0 && p.x < self.w as f32 && p.y < self.h as f32
     }
 
-    /// Bilinear window around `p`, clamped at the border.
-    fn window(&self, p: &P2, out: &mut [[f32; 3]]) {
+    /// Bilinear patch of `S` x `S` px around `p`, clamped at the border.
+    fn patch<const S: usize>(&self, p: &P2, out: &mut [[f32; S]; S]) {
         let (fx, fy) = (p.x.floor(), p.y.floor());
         let (ax, ay) = (p.x - fx, p.y - fy);
-        let w = [
-            (1.0 - ax) * (1.0 - ay),
-            ax * (1.0 - ay),
-            (1.0 - ax) * ay,
-            ax * ay,
-        ];
-        let cx = |x: i32| x.clamp(0, self.w as i32 - 1) as usize;
-        let cy = |y: i32| y.clamp(0, self.h as i32 - 1) as usize * self.w;
-        let mut k = 0;
-        for y in fy as i32 - R..=fy as i32 + R {
-            let (r0, r1) = (cy(y), cy(y + 1));
-            for x in fx as i32 - R..=fx as i32 + R {
-                let (x0, x1) = (cx(x), cx(x + 1));
-                let q = [
-                    &self.d[r0 + x0],
-                    &self.d[r0 + x1],
-                    &self.d[r1 + x0],
-                    &self.d[r1 + x1],
-                ];
-                for c in 0..3 {
-                    out[k][c] = q[0][c] * w[0] + q[1][c] * w[1] + q[2][c] * w[2] + q[3][c] * w[3];
+        let half = (S / 2) as i32;
+        let (x, y) = (fx as i32 - half, fy as i32 - half);
+        let inside = x >= 0 && x + (S as i32) < self.w as i32;
+        let line = |y: i32| -> [f32; S] {
+            let row = &self.g[y.clamp(0, self.h as i32 - 1) as usize * self.w..][..self.w];
+            let mut b = [[0.0f32; S]; 2];
+            if inside {
+                b[0].copy_from_slice(&row[x as usize..][..S]);
+                b[1].copy_from_slice(&row[x as usize + 1..][..S]);
+            } else {
+                let at = |x: i32| row[x.clamp(0, self.w as i32 - 1) as usize];
+                for k in 0..S {
+                    b[0][k] = at(x + k as i32);
+                    b[1][k] = at(x + k as i32 + 1);
                 }
-                k += 1;
             }
+            std::array::from_fn(|k| b[0][k] * (1.0 - ax) + b[1][k] * ax)
+        };
+        let mut top = line(y);
+        for (r, o) in out.iter_mut().enumerate() {
+            let low = line(y + r as i32 + 1);
+            for k in 0..S {
+                o[k] = top[k] * (1.0 - ay) + low[k] * ay;
+            }
+            top = low;
         }
     }
 }
 
+/// Scharr derivatives between three rows around column `x`.
+fn scharr(u: &[f32], m: &[f32], v: &[f32], x: usize) -> (f32, f32) {
+    let (l, r) = (x - 1, x + 1);
+    let gx = 3.0 * (u[r] - u[l] + v[r] - v[l]) + 10.0 * (m[r] - m[l]);
+    let gy = 3.0 * (v[l] - u[l] + v[r] - u[r]) + 10.0 * (v[x] - u[x]);
+    (gx / 32.0, gy / 32.0)
+}
+
+/// Blur and take every other pixel.
 fn half(w: usize, h: usize, g: &[f32]) -> (usize, usize, Vec<f32>) {
-    const K: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
     let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
     let at = |i: usize, k: usize, n: usize| (2 * i + k).saturating_sub(2).min(n - 1);
-    let mut t = vec![0.0; nw * h];
-    for y in 0..h {
-        for x in 0..nw {
-            t[y * nw + x] = (0..5).map(|k| K[k] * g[y * w + at(x, k, w)]).sum();
-        }
-    }
+    let blur =
+        |a: f32, b: f32, c: f32, d: f32, e: f32| 0.0625 * (a + e) + 0.25 * (b + d) + 0.375 * c;
     let mut o = vec![0.0; nw * nh];
-    for y in 0..nh {
-        for (k, c) in K.iter().enumerate() {
-            let r = at(y, k, h) * nw;
-            for x in 0..nw {
-                o[y * nw + x] += c * t[r + x];
-            }
+    let mut t = vec![0.0; w];
+    for (y, o) in o.chunks_mut(nw).enumerate() {
+        let [a, b, c, d, e]: [&[f32]; 5] = std::array::from_fn(|k| &g[at(y, k, h) * w..][..w]);
+        for x in 0..w {
+            t[x] = blur(a[x], b[x], c[x], d[x], e[x]);
+        }
+        for (x, o) in o.iter_mut().enumerate() {
+            *o = if x > 0 && 2 * x + 2 < w {
+                let t = &t[2 * x - 2..2 * x + 3];
+                blur(t[0], t[1], t[2], t[3], t[4])
+            } else {
+                let t: [f32; 5] = std::array::from_fn(|k| t[at(x, k, w)]);
+                blur(t[0], t[1], t[2], t[3], t[4])
+            };
         }
     }
     (nw, nh, o)
@@ -106,32 +105,57 @@ fn pyramid(w: usize, h: usize, g: &[u8]) -> Vec<Level> {
     let mut cur = (w, h, g.iter().map(|&x| x as f32).collect::<Vec<_>>());
     let mut out = Vec::new();
     loop {
-        out.push(Level::new(cur.0, cur.1, &cur.2));
-        if out.len() == LEVELS || (out.len() > COARSE && cur.0.min(cur.1) < 4 * R as usize) {
+        let next = half(cur.0, cur.1, &cur.2);
+        let small = cur.0.min(cur.1) < 4 * R as usize;
+        out.push(Level {
+            w: cur.0,
+            h: cur.1,
+            g: cur.2,
+        });
+        if out.len() == LEVELS || (out.len() > COARSE && small) {
             return out;
         }
-        cur = half(cur.0, cur.1, &cur.2);
+        cur = next;
     }
+}
+
+/// Sum of products.
+fn sum(a: &[[f32; N]; N], b: &[[f32; N]; N]) -> f32 {
+    let mut s = [0.0f32; N];
+    for (a, b) in a.iter().zip(b) {
+        for k in 0..N {
+            s[k] += a[k] * b[k];
+        }
+    }
+    s.iter().sum()
 }
 
 /// Follow `p` (full-resolution px) from `a` to `b` over levels `hi..=lo`.
 fn lk(a: &[Level], b: &[Level], p: P2, guess: P2, hi: usize, lo: usize) -> Option<P2> {
-    const N: usize = ((2 * R + 1) * (2 * R + 1)) as usize;
-    let (mut t, mut c) = ([[0.0f32; 3]; N], [[0.0f32; 3]; N]);
+    let mut wide = [[0.0f32; M]; M];
+    let (mut t, mut dx, mut dy, mut c) = (
+        [[0.0f32; N]; N],
+        [[0.0; N]; N],
+        [[0.0; N]; N],
+        [[0.0; N]; N],
+    );
     let mut q = guess;
     for l in (lo..=hi).rev() {
         let s = 1.0 / (1 << l) as f32;
         let (pl, mut ql) = (p * s, q * s);
-        a[l].window(&pl, &mut t);
-        let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
-        for v in &t {
-            xx += v[1] * v[1];
-            xy += v[1] * v[2];
-            yy += v[2] * v[2];
+        a[l].patch(&pl, &mut wide);
+        for y in 0..N {
+            for x in 0..N {
+                t[y][x] = wide[y + 1][x + 1];
+                (dx[y][x], dy[y][x]) = scharr(&wide[y], &wide[y + 1], &wide[y + 2], x + 1);
+            }
         }
+        let xx = sum(&dx, &dx);
+        let xy = sum(&dx, &dy);
+        let yy = sum(&dy, &dy);
         let det = xx * yy - xy * xy;
         let min = 0.5 * (xx + yy - ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt());
-        if min / (N as f32) < 0.02 {
+        if min / ((N * N) as f32) < 0.02 {
             if l == lo {
                 return None;
             }
@@ -142,13 +166,13 @@ fn lk(a: &[Level], b: &[Level], p: P2, guess: P2, hi: usize, lo: usize) -> Optio
             if !b[l].inside(&ql) {
                 return None;
             }
-            b[l].window(&ql, &mut c);
-            let (mut ex, mut ey) = (0.0, 0.0);
-            for (v, w) in t.iter().zip(&c) {
-                let e = v[0] - w[0];
-                ex += e * v[1];
-                ey += e * v[2];
+            b[l].patch(&ql, &mut c);
+            for y in 0..N {
+                for x in 0..N {
+                    c[y][x] = t[y][x] - c[y][x];
+                }
             }
+            let (ex, ey) = (sum(&c, &dx), sum(&c, &dy));
             let d = P2::new(yy * ex - xy * ey, xx * ey - xy * ex) / det;
             ql += d;
             if d.norm() < 0.01 {
@@ -187,16 +211,23 @@ fn follow(a: &[Level], b: &[Level], p: P2) -> Option<P2> {
 /// Corners at the coarse level, away from `taken`; full-resolution px.
 fn detect(l: &Level, taken: &[P2], max: usize) -> Vec<P2> {
     let (w, h) = (l.w, l.h);
+    let mut d = vec![(0.0f32, 0.0f32); w * h];
+    for y in 1..h - 1 {
+        let [u, m, v]: [&[f32]; 3] = std::array::from_fn(|k| &l.g[(y + k - 1) * w..][..w]);
+        for x in 1..w - 1 {
+            d[y * w + x] = scharr(u, m, v, x);
+        }
+    }
     let mut e = vec![0.0f32; w * h];
     let mut top = 0.0f32;
     for y in 2..h.saturating_sub(2) {
         for x in 2..w - 2 {
             let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
             for r in y - 1..=y + 1 {
-                for v in &l.d[r * w + x - 1..=r * w + x + 1] {
-                    xx += v[1] * v[1];
-                    xy += v[1] * v[2];
-                    yy += v[2] * v[2];
+                for v in &d[r * w + x - 1..=r * w + x + 1] {
+                    xx += v.0 * v.0;
+                    xy += v.0 * v.1;
+                    yy += v.1 * v.1;
                 }
             }
             let m = 0.5 * (xx + yy - ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt());
@@ -273,7 +304,7 @@ impl Tracker {
 
     pub fn push(&mut self, gray: &[u8]) {
         let cur = pyramid(self.w, self.h, gray);
-        let small: Vec<f32> = cur[cur.len() - 1].d.iter().map(|d| d[0]).collect();
+        let small = cur[cur.len() - 1].g.clone();
         let before = self.live.len().max(1) as f32;
         if !self.prev.is_empty() {
             let n = std::thread::available_parallelism().map_or(4, |x| x.get());
@@ -404,7 +435,14 @@ mod tests {
         for t in tr {
             let (a, b) = (&t[0], &t[t.len() - 1]);
             let n = (b.frame - a.frame) as f64;
-            assert!((b.p - a.p - Vector2::new(3.3, -1.7) * n).norm() < 0.3);
+            // Near the border a part of the window is missing.
+            let r = R as f64;
+            if [a.p, b.p]
+                .iter()
+                .all(|p| p.x > r && p.y > r && p.x < w as f64 - r && p.y < h as f64 - r)
+            {
+                assert!((b.p - a.p - Vector2::new(3.3, -1.7) * n).norm() < 0.1);
+            }
         }
     }
 }

@@ -223,6 +223,13 @@ impl Reader {
         }
         let mut child = Command::new("ffmpeg")
             .args(["-nostdin", "-hide_banner", "-nostats", "-v", "info"])
+            // The same pixels for a fraction of the processor time; ffmpeg falls
+            // back to software where the hardware cannot decode the format.
+            .args(if cfg!(target_os = "macos") {
+                &["-hwaccel", "videotoolbox"][..]
+            } else {
+                &[]
+            })
             .args(span.args())
             .arg("-i")
             .arg(path)
