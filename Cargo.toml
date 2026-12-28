@@ -1,0 +1,18 @@
+[package]
+name = "tebure"
+# 0.0.0 is never released (see .github/workflows/release.yml). The first
+# working version sets a real version and removes `publish = false`.
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "Video stabilization without a camera profile, as a command line tool for AI agents"
+license = "MIT OR Apache-2.0"
+authors = ["Yusuke Shibata <yusukeshib@gmail.com>"]
+repository = "https://github.com/yusukeshib/gyro"
+readme = "README.md"
+keywords = ["video", "stabilization", "ffmpeg", "cli", "agent"]
+categories = ["command-line-utilities", "multimedia::video"]
+exclude = [".github/", "tests/"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
