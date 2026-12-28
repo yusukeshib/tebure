@@ -2,6 +2,7 @@
 use crate::lens::Lens;
 use crate::so3::{M3, V3, exp, log};
 use crate::solve::{Obs, ScenePoint, Segment, pose, segments};
+use crate::video::Format;
 use nalgebra::Vector2;
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +36,11 @@ impl Motion {
             rectilinear: false,
             max_zoom: 1.0,
             black: true,
+            dynamic: false,
+            rotation: false,
+            area: (self.width as f64, self.height as f64),
         };
-        let e = Warp::new(self.clone(), &o).shake(tracks);
+        let e = Warp::new(self.clone(), &o).map_or(Vec::new(), |w| w.shake(tracks));
         let share: Vec<f64> = (0..e.len())
             .map(|i| {
                 let near = &e[i.saturating_sub(4)..(i + 5).min(e.len())];
@@ -61,8 +65,8 @@ impl Motion {
 pub enum Stabilize {
     /// Gaussian smoothing with this standard deviation in seconds.
     Smooth(f64),
-    /// Hold the mean orientation.
-    Lock,
+    /// Hold the orientation of a frame, or the mean orientation.
+    Lock(Option<usize>),
     Off,
 }
 
@@ -73,6 +77,12 @@ pub struct Options {
     pub max_zoom: f64,
     /// Leave uncovered areas black instead of weakening the correction.
     pub black: bool,
+    /// Let the enlargement follow the need over time.
+    pub dynamic: bool,
+    /// Use camera rotation only.
+    pub rotation: bool,
+    /// Output area, centred in the input frame, in analysis px.
+    pub area: (f64, f64),
 }
 
 enum Target {
@@ -91,7 +101,9 @@ pub struct Warp {
     /// Trust in each scene point per frame: its index and weight.
     trust: Vec<Vec<(usize, f64)>>,
     out_lens: Lens,
-    pub zoom: f64,
+    /// Enlargement per frame.
+    pub zoom: Vec<f64>,
+    area: (f64, f64),
     /// Applied share per frame of the smoothing time, or of the correction
     /// towards a fixed orientation.
     pub strength: Vec<f64>,
@@ -205,7 +217,16 @@ fn mean(p: &[(M3, V3)]) -> (M3, V3) {
 }
 
 impl Warp {
-    pub fn new(m: Motion, o: &Options) -> Self {
+    /// Fails with the necessary enlargement when `max_zoom` is too small for any
+    /// output without black edges.
+    pub fn new(mut m: Motion, o: &Options) -> Result<Self, f64> {
+        if o.rotation {
+            m.position.iter_mut().for_each(|c| *c = [0.0; 3]);
+            m.points.iter_mut().for_each(|p| p.rho = 0.0);
+        }
+        if matches!(o.stabilize, Stabilize::Off) {
+            m.readout = 0.0;
+        }
         let r: Vec<M3> = m
             .rotation
             .iter()
@@ -216,8 +237,10 @@ impl Warp {
         let real: Vec<_> = (0..r.len()).map(|i| pose(&seg, &r, &c, i as f64)).collect();
         let target = match o.stabilize {
             Stabilize::Smooth(s) => Target::Smooth(s * m.fps),
-            Stabilize::Lock => {
-                let (r, c) = mean(&real);
+            Stabilize::Lock(at) => {
+                let (r, c) = at
+                    .and_then(|i| real.get(i).copied())
+                    .unwrap_or_else(|| mean(&real));
                 Target::Fixed(r, c)
             }
             Stabilize::Off => Target::Smooth(0.0),
@@ -236,14 +259,15 @@ impl Warp {
             target,
             trust: Vec::new(),
             out_lens,
-            zoom: 1.0,
+            zoom: vec![1.0; n],
+            area: o.area,
             strength: vec![1.0; n],
             travel: vec![1.0; n],
         };
         w.trust = w.each(&|i| w.trust(i));
         w.limit_travel();
-        w.fit(o);
-        w
+        w.fit(o)?;
+        Ok(w)
     }
 
     fn each<T: Send>(&self, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
@@ -444,12 +468,17 @@ impl Warp {
     }
 
     fn border(&self, n: usize) -> Vec<P2> {
-        let (w, h) = (self.m.width as f64 - 1.0, self.m.height as f64 - 1.0);
+        let (w, h) = (self.area.0 - 1.0, self.area.1 - 1.0);
+        let corner = P2::new(
+            (self.m.width as f64 - 1.0 - w) / 2.0,
+            (self.m.height as f64 - 1.0 - h) / 2.0,
+        );
         let t = |k: usize| k as f64 / n as f64;
         let mut v: Vec<P2> = (0..n).map(|k| P2::new(w * t(k), 0.0)).collect();
         v.extend((0..n).map(|k| P2::new(w, h * t(k))));
         v.extend((0..n).map(|k| P2::new(w * (1.0 - t(k)), h)));
         v.extend((0..n).map(|k| P2::new(0.0, h * (1.0 - t(k)))));
+        v.iter_mut().for_each(|p| *p += corner);
         v
     }
 
@@ -462,10 +491,21 @@ impl Warp {
 
     /// Smallest enlargement that covers every frame; where the limit is not
     /// enough, weaken the correction smoothly around those frames.
-    fn fit(&mut self, o: &Options) {
+    fn fit(&mut self, o: &Options) -> Result<(), f64> {
         let border = self.border(16);
         if !o.black {
             let z = o.max_zoom;
+            let least = self.each(&|i| {
+                if self.covered(i, 0.0, z, &border) {
+                    1.0
+                } else {
+                    bisect(1.0, 4.0, &|z| self.covered(i, 0.0, z, &border))
+                }
+            });
+            let least = least.into_iter().fold(1.0, f64::max);
+            if least > z {
+                return Err(least);
+            }
             let limit = self.each(&|i| {
                 if self.covered(i, 1.0, z, &border) {
                     1.0
@@ -485,7 +525,13 @@ impl Warp {
                 bisect(1.0, o.max_zoom, &|z| self.covered(i, a, z, &border))
             }
         });
-        self.zoom = need.into_iter().fold(1.0, f64::max);
+        self.zoom = if o.dynamic {
+            let room: Vec<f64> = need.iter().map(|z| 1.0 / z).collect();
+            ease(&room, self.m.fps).iter().map(|x| 1.0 / x).collect()
+        } else {
+            vec![need.into_iter().fold(1.0, f64::max); self.frames()]
+        };
+        Ok(())
     }
 
     /// Median change of velocity of the tracked points at every frame, in the
@@ -497,15 +543,15 @@ impl Warp {
                 at[o.frame].push((j, k, o.p));
             }
         }
-        let k = 1920.0 / self.m.width as f64;
+        let k = 1920.0 / self.m.width.max(self.m.height) as f64;
         let placed = self.each(&|i| {
             let p: Vec<P2> = at[i].iter().map(|x| x.2).collect();
             // Invert the output-to-source mapping.
             let mut q = p.clone();
             for _ in 0..4 {
-                let m = self.map(i, self.strength[i], self.zoom, &q);
+                let m = self.map(i, self.strength[i], self.zoom[i], &q);
                 for ((q, m), p) in q.iter_mut().zip(m).zip(&p) {
-                    *q += (p - m) / self.zoom;
+                    *q += (p - m) / self.zoom[i];
                 }
             }
             q
@@ -540,11 +586,36 @@ impl Warp {
 
     /// Edge of the output picture in the source, analysis px.
     pub fn boundary(&self, i: usize) -> Vec<P2> {
-        self.map(i, self.strength[i], self.zoom, &self.border(48))
+        self.map(i, self.strength[i], self.zoom[i], &self.border(48))
     }
 
-    /// Resample a yuv420p frame of any size with the source aspect ratio.
-    pub fn render(&self, i: usize, src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    /// Resample a source frame of any size; the output is `canvas`, centred in
+    /// the source frame.
+    pub fn render(
+        &self,
+        i: usize,
+        src: &[u8],
+        f: &Format,
+        full: bool,
+        (w, h): (usize, usize),
+        canvas: (usize, usize),
+    ) -> Vec<u8> {
+        if f.bits > 8 {
+            self.resample::<u16>(i, src, f, full, (w, h), canvas)
+        } else {
+            self.resample::<u8>(i, src, f, full, (w, h), canvas)
+        }
+    }
+
+    fn resample<T: Sample>(
+        &self,
+        i: usize,
+        src: &[u8],
+        f: &Format,
+        full: bool,
+        (w, h): (usize, usize),
+        canvas: (usize, usize),
+    ) -> Vec<u8> {
         let (gw, gh) = (
             (self.m.width as f64 / CELL).ceil() as usize + 1,
             (self.m.height as f64 / CELL).ceil() as usize + 1,
@@ -556,42 +627,63 @@ impl Warp {
         let map: Vec<P2> = std::thread::scope(|sc| {
             let hs: Vec<_> = grid
                 .chunks(grid.len().div_ceil(t))
-                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom, c)))
+                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom[i], c)))
                 .collect();
             hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
         });
-        let s = self.m.width as f64 / w as f64;
-        let mut out = vec![0u8; src.len()];
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let (oy, oc) = out.split_at_mut(w * h);
-        let (ou, ov) = oc.split_at_mut(cw * ch);
-        let (sy, sc_) = src.split_at(w * h);
-        let (su, sv) = sc_.split_at(cw * ch);
-        // Chroma sits on even columns and between rows.
-        for (o, src, w, h, step, dy, black) in [
-            (oy, sy, w, h, 1.0, 0.0, 16),
-            (ou, su, cw, ch, 2.0, 0.5, 128),
-            (ov, sv, cw, ch, 2.0, 0.5, 128),
-        ] {
-            let rows = h.div_ceil(t);
+        let s = P2::new(
+            self.m.width as f64 / w as f64,
+            self.m.height as f64 / h as f64,
+        );
+        let corner = P2::new((w - canvas.0) as f64 / 2.0, (h - canvas.1) as f64 / 2.0);
+        let mut out = vec![0u8; f.size(canvas.0, canvas.1)];
+        let (mut o, mut src) = (&mut out[..], src);
+        let level = 1usize << (f.bits - 8);
+        for (k, (&(w, h), &(cw, ch))) in f
+            .planes(w, h)
+            .iter()
+            .zip(&f.planes(canvas.0, canvas.1))
+            .enumerate()
+        {
+            let (o_, rest) = o.split_at_mut(cw * ch * T::BYTES);
+            o = rest;
+            let (src_, rest) = src.split_at(w * h * T::BYTES);
+            src = rest;
+            // Chroma sits on even columns and, for 4:2:0, between rows.
+            let step = if k == 0 {
+                P2::new(1.0, 1.0)
+            } else {
+                P2::new((1 << f.sx) as f64, (1 << f.sy) as f64)
+            };
+            let dy = (step.y - 1.0) / 2.0;
+            let black = match (k, full) {
+                (0, true) => 0.0,
+                (0, false) => (16 * level) as f32,
+                _ => (128 * level) as f32,
+            };
+            let max = (256 * level - 1) as f32;
+            let rows = ch.div_ceil(t);
             std::thread::scope(|sc| {
-                for (b, chunk) in o.chunks_mut(rows * w).enumerate() {
+                for (b, chunk) in o_.chunks_mut(rows * cw * T::BYTES).enumerate() {
                     let map = &map;
                     sc.spawn(move || {
-                        for (r, line) in chunk.chunks_mut(w).enumerate() {
-                            let y = (((b * rows + r) as f64 * step + dy + 0.5) * s - 0.5) / CELL;
+                        for (r, line) in chunk.chunks_mut(cw * T::BYTES).enumerate() {
+                            let y = (b * rows + r) as f64 * step.y + dy + corner.y;
+                            let y = ((y + 0.5) * s.y - 0.5) / CELL;
                             let gy = (y.max(0.0) as usize).min(gh - 2);
                             let fy = y - gy as f64;
-                            for (x, o) in line.iter_mut().enumerate() {
-                                let x = ((x as f64 * step + 0.5) * s - 0.5) / CELL;
+                            for x_ in 0..cw {
+                                let x = x_ as f64 * step.x + corner.x;
+                                let x = ((x + 0.5) * s.x - 0.5) / CELL;
                                 let gx = (x.max(0.0) as usize).min(gw - 2);
                                 let fx = x - gx as f64;
                                 let k = gy * gw + gx;
                                 let p = (map[k] * (1.0 - fx) + map[k + 1] * fx) * (1.0 - fy)
                                     + (map[k + gw] * (1.0 - fx) + map[k + gw + 1] * fx) * fy;
-                                let px = ((p.x + 0.5) / s - 0.5) / step;
-                                let py = ((p.y + 0.5) / s - 0.5 - dy) / step;
-                                *o = cubic(src, w, h, px as f32, py as f32).unwrap_or(black);
+                                let px = ((p.x + 0.5) / s.x - 0.5) / step.x;
+                                let py = ((p.y + 0.5) / s.y - 0.5 - dy) / step.y;
+                                let v = cubic::<T>(src_, w, h, px as f32, py as f32);
+                                T::put(line, x_, v.map_or(black, |v| v.clamp(0.0, max)));
                             }
                         }
                     });
@@ -602,9 +694,35 @@ impl Warp {
     }
 }
 
+trait Sample {
+    const BYTES: usize;
+    fn get(b: &[u8], i: usize) -> f32;
+    fn put(b: &mut [u8], i: usize, v: f32);
+}
+
+impl Sample for u8 {
+    const BYTES: usize = 1;
+    fn get(b: &[u8], i: usize) -> f32 {
+        b[i] as f32
+    }
+    fn put(b: &mut [u8], i: usize, v: f32) {
+        b[i] = (v + 0.5) as u8;
+    }
+}
+
+impl Sample for u16 {
+    const BYTES: usize = 2;
+    fn get(b: &[u8], i: usize) -> f32 {
+        u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as f32
+    }
+    fn put(b: &mut [u8], i: usize, v: f32) {
+        b[2 * i..2 * i + 2].copy_from_slice(&((v + 0.5) as u16).to_le_bytes());
+    }
+}
+
 /// Catmull-Rom sample; `None` outside the picture.
-fn cubic(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Option<u8> {
-    if !(x > -1.0 && y > -1.0 && x < w as f32 && y < h as f32) {
+fn cubic<T: Sample>(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Option<f32> {
+    if !(x > -0.75 && y > -0.75 && x < w as f32 - 0.25 && y < h as f32 - 0.25) {
         return None;
     }
     let (fx, fy) = (x.floor(), y.floor());
@@ -623,8 +741,8 @@ fn cubic(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Option<u8> {
     for (j, wy) in ky.iter().enumerate() {
         let row = (iy + j as i32).clamp(0, h as i32 - 1) as usize * w;
         for (i, wx) in kx.iter().enumerate() {
-            s += wy * wx * src[row + (ix + i as i32).clamp(0, w as i32 - 1) as usize] as f32;
+            s += wy * wx * T::get(src, row + (ix + i as i32).clamp(0, w as i32 - 1) as usize);
         }
     }
-    Some((s + 0.5).clamp(0.0, 255.0) as u8)
+    Some(s)
 }

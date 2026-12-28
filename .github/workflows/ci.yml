@@ -28,6 +28,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install FFmpeg
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg
+          else sudo apt-get update && sudo apt-get install -y ffmpeg; fi
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

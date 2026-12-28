@@ -14,6 +14,10 @@ keywords = ["video", "stabilization", "ffmpeg", "cli", "agent"]
 categories = ["command-line-utilities", "multimedia::video"]
 exclude = [".github/", "tests/"]
 
+[profile.dev]
+# The solver and the renderer are unusably slow without optimization.
+opt-level = 2
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 nalgebra = "0.35.0"

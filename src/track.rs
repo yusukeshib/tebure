@@ -242,7 +242,18 @@ pub struct Tracker {
     pub frames: usize,
     /// Points followed into each frame.
     pub followed: Vec<usize>,
+    /// Areas to leave out: x, y, width, height.
+    pub ignore: Vec<[f32; 4]>,
+    /// Small copy of the last frame, and per frame the difference to it and
+    /// the share of points that could be followed.
+    small: Vec<f32>,
+    change: Vec<(f32, f32)>,
 }
+
+/// A cut loses nearly all points and changes the picture far more than the
+/// frames around it; fast camera movement does only one of these.
+const CUT_FOLLOWED: f32 = 0.06;
+const CUT_CHANGE: f32 = 10.0;
 
 impl Tracker {
     pub fn new(w: usize, h: usize) -> Self {
@@ -254,11 +265,16 @@ impl Tracker {
             tracks: Vec::new(),
             frames: 0,
             followed: Vec::new(),
+            ignore: Vec::new(),
+            small: Vec::new(),
+            change: Vec::new(),
         }
     }
 
     pub fn push(&mut self, gray: &[u8]) {
         let cur = pyramid(self.w, self.h, gray);
+        let small: Vec<f32> = cur[cur.len() - 1].d.iter().map(|d| d[0]).collect();
+        let before = self.live.len().max(1) as f32;
         if !self.prev.is_empty() {
             let n = std::thread::available_parallelism().map_or(4, |x| x.get());
             let (a, b) = (&self.prev, &cur);
@@ -280,10 +296,23 @@ impl Tracker {
                 hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
             });
         }
+        let ignore = self.ignore.clone();
+        let ignore = |p: &P2| {
+            ignore
+                .iter()
+                .any(|r| p.x >= r[0] && p.y >= r[1] && p.x < r[0] + r[2] && p.y < r[1] + r[3])
+        };
+        self.live.retain(|x| !ignore(&x.1));
         self.followed.push(self.live.len());
+        let d = small.iter().zip(&self.small).map(|(a, b)| (a - b).abs());
+        let d = d.sum::<f32>() / small.len() as f32;
+        self.change.push((d, self.live.len() as f32 / before));
+        self.small = small;
         if self.live.len() < POINTS {
             let taken: Vec<P2> = self.live.iter().map(|x| x.1).collect();
-            for p in detect(&cur[COARSE], &taken, POINTS - taken.len()) {
+            let mut found = detect(&cur[COARSE], &taken, POINTS - taken.len());
+            found.retain(|p| !ignore(p));
+            for p in found {
                 self.live.push((self.tracks.len(), p));
                 self.tracks.push(Vec::new());
             }
@@ -293,6 +322,22 @@ impl Tracker {
         }
         self.prev = cur;
         self.frames += 1;
+    }
+
+    /// First frame of every shot.
+    pub fn shots(&self) -> Vec<usize> {
+        let c = &self.change;
+        let at = |i: usize| c.get(i).map_or(0.0, |x| x.0);
+        let mut v = vec![0];
+        v.extend((1..c.len()).filter(|&i| {
+            let around = if i > 1 {
+                at(i - 1).max(at(i + 1))
+            } else {
+                at(i + 1)
+            };
+            c[i].1 < CUT_FOLLOWED && c[i].0 > CUT_CHANGE && c[i].0 > 1.5 * around
+        }));
+        v
     }
 
     /// The longest tracks of every part of the picture.

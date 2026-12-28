@@ -343,7 +343,20 @@ struct Problem<'a> {
     scale: f64,
     translation: bool,
     width: f64,
+    known: Known,
 }
+
+/// Values the caller knows; the rest is estimated.
+#[derive(Clone, Copy, Default)]
+pub struct Known {
+    /// Focal length, px.
+    pub focal: Option<f64>,
+    /// Readout as a fraction of the frame interval.
+    pub readout: Option<f64>,
+}
+
+/// Weight that pins a known value.
+const P_KNOWN: f64 = 1e5;
 
 /// Real lenses lie near the line from equidistant fisheye (0, 0) to pinhole
 /// (1/3, 2/15). Weight of that prior in units of the residual scale: tracks on
@@ -366,18 +379,20 @@ impl Problem<'_> {
     ) -> (SMatrix<f64, GLOBALS, 1>, SMatrix<f64, GLOBALS, GLOBALS>) {
         let w = P_LENS * self.scale;
         let (a, b) = (w / 0.25, w / 0.1);
+        let pin = |x: Option<f64>| if x.is_some() { P_KNOWN } else { 0.1 };
+        let (pf, pr) = (pin(self.known.focal), pin(self.known.readout));
         let e = SMatrix::from([[
-            (s.lens.f / self.width).ln() * 0.1,
+            (s.lens.f / self.known.focal.unwrap_or(self.width)).ln() * pf,
             (s.lens.k1 - 1.0 / 6.0) * a,
             (s.lens.k2 - 0.4 * s.lens.k1) * b,
-            (s.readout - 0.5) * 0.1,
+            (s.readout - self.known.readout.unwrap_or(0.5)) * pr,
         ]]);
         let mut j = SMatrix::<f64, GLOBALS, GLOBALS>::zeros();
-        j[(0, 0)] = 0.1;
+        j[(0, 0)] = pf;
         j[(1, 1)] = a;
         j[(2, 1)] = -0.4 * b;
         j[(2, 2)] = b;
-        j[(3, 3)] = 0.1;
+        j[(3, 3)] = pr;
         (e, j)
     }
 
@@ -731,24 +746,30 @@ pub fn split(tracks: Vec<Vec<Obs>>) -> Vec<Vec<Obs>> {
 
 /// Estimate lens, readout and camera motion. `tracks` must come from [`split`],
 /// sorted by frame.
-pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Option<Solution> {
+pub fn solve(
+    tracks: &[Vec<Obs>],
+    frames: usize,
+    width: f64,
+    height: f64,
+    known: Known,
+) -> Option<Solution> {
     if frames < 4 || tracks.len() < 8 {
         return None;
     }
     let mk = |f, k1, k2| Lens {
-        f,
+        f: known.focal.unwrap_or(f),
         k1,
         k2,
         cx: width / 2.0,
         cy: height / 2.0,
     };
-    let half = width / 2.0;
+    let half = width.max(height) / 2.0;
     let starts = [
         mk(half / 32.5f64.to_radians().tan(), 1.0 / 3.0, 2.0 / 15.0),
         mk(half / 45f64.to_radians(), 0.0, 0.0),
         mk(half / 60f64.to_radians(), 0.0, 0.0),
     ];
-    let unit = width / 1920.0;
+    let unit = width.max(height) / 1920.0;
     let start = |lens: Lens| {
         let mut pb = Problem {
             tracks,
@@ -757,8 +778,10 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
             scale: 3.0 * unit,
             translation: false,
             width,
+            known,
         };
         let mut s = initial(tracks, frames, lens);
+        s.readout = known.readout.unwrap_or(s.readout);
         let (_, a, _) = pb.run(&mut s, 40);
         // Break the symmetry between depth and translation.
         for (j, p) in s.pts.iter_mut().enumerate() {
@@ -794,6 +817,7 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
         scale: 1.0,
         translation: true,
         width,
+        known,
     };
     let (mut converged, mut med, mut cost) = (false, 0.0, 0.0);
     for _ in 0..4 {
@@ -1061,6 +1085,7 @@ mod tests {
                 60,
                 1920.0,
                 1080.0,
+                Known::default(),
             )
             .unwrap();
             assert!(s.converged && s.kept == s.tracks);

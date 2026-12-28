@@ -29,7 +29,7 @@ fn main() {
             .unwrap()
             .trim_end_matches(".txt")
             .to_string();
-        let Some(s) = solve(&split(t), n, w, h) else {
+        let Some(s) = solve(&split(t), n, w, h, Default::default()) else {
             println!("{name}: no solution");
             continue;
         };
