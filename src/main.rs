@@ -1,5 +1,5 @@
 use clap::error::ErrorKind;
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -10,20 +10,56 @@ use tebure::warp::{Options, Stabilize, Warp};
 
 /// Video stabilization and lens correction without a camera profile.
 ///
-/// Prints one JSON result on stdout; progress goes to stderr. Exit codes:
-/// 0 done, 2 wrong usage, 3 unreadable input, 4 no trustworthy result (nothing
-/// is written), 5 the output could not be written.
+/// Estimates lens, rolling shutter, camera motion and depth from the video
+/// itself. Needs no settings. ffmpeg and ffprobe must be on the PATH.
 #[derive(Parser)]
-#[command(version, arg_required_else_help = true)]
+#[command(version, arg_required_else_help = true, after_help = GUIDE)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 
+const GUIDE: &str = "\
+Examples:
+  tebure correct in.mov -o out.mov
+
+  Look before rendering, or try several settings on one analysis:
+  tebure analyze in.mov -o motion.json
+  tebure preview in.mov --motion motion.json -o sheet.png
+  tebure render  in.mov --motion motion.json -o out.mov
+
+  sheet.png shows 8 moments: the result on the left, the source with the crop
+  boundary on the right. To judge the movement, write a .mp4 instead.
+
+Time:
+  `analyze` takes a few times the length of the video, `render` of 4K a few
+  times more. Allow for that in time limits, or try --start and --duration first.
+
+Result:
+  One line of JSON on stdout, also for errors; progress on stderr.
+  shots[].weak_frames       frames whose motion could not be estimated; the
+                            correction fades out there and shake remains
+  shots[].lens_reliable     whether --lens rectilinear is possible
+  correction.strength_min   below 1: --max-crop limited the correction; raise it
+                            to remove more slow movement
+  correction.crop_percent   share of width and height given up
+
+Exit codes:
+  0  done
+  2  wrong usage
+  3  the input cannot be read
+  4  no trustworthy result; nothing is written. Leave out parts where something
+     covers the picture (--start, --duration, --ignore-region)
+  5  the output could not be written";
+
 #[derive(Subcommand)]
 enum Command {
     /// Correct a video: analyze and render in one step
+    #[command(
+        after_help = "Example:\n  tebure correct in.mov -o out.mov\n\nSee `tebure --help` for the result and the exit codes."
+    )]
     Correct {
+        /// Video to read; it is never changed
         input: PathBuf,
         #[command(flatten)]
         part: Part,
@@ -37,7 +73,11 @@ enum Command {
         out: Out,
     },
     /// Estimate lens and camera motion and save them as a motion file
+    #[command(
+        after_help = "Example:\n  tebure analyze in.mov -o motion.json\n\nSee `tebure --help` for the result and the exit codes."
+    )]
     Analyze {
+        /// Video to read; it is never changed
         input: PathBuf,
         #[command(flatten)]
         part: Part,
@@ -47,7 +87,11 @@ enum Command {
         out: Out,
     },
     /// Correct a video with a motion file
+    #[command(
+        after_help = "Example:\n  tebure render in.mov --motion motion.json -o out.mov --smoothness 1\n\nSee `tebure --help` for the result and the exit codes."
+    )]
     Render {
+        /// Video to read; it is never changed
         input: PathBuf,
         /// Motion file from `analyze`
         #[arg(long)]
@@ -59,8 +103,12 @@ enum Command {
         #[command(flatten)]
         out: Out,
     },
-    /// Compare the result with the source: a video, or a sheet of frames (.png)
+    /// Compare the result with the source: a sheet of frames (.png) or a video (.mp4)
+    #[command(
+        after_help = "Examples:\n  tebure preview in.mov --motion motion.json -o sheet.png\n  tebure preview in.mov --motion motion.json -o part.mp4 --start 5 --duration 10\n\nUse the same look options (--stabilize to --warp) as for `render`."
+    )]
     Preview {
+        /// Video to read; it is never changed
         input: PathBuf,
         /// Motion file from `analyze`
         #[arg(long)]
@@ -83,7 +131,7 @@ enum Command {
 
 #[derive(Args)]
 struct Out {
-    /// File to write
+    /// File to write; the extension selects the format
     #[arg(long, short)]
     output: PathBuf,
     /// Replace existing files
@@ -174,11 +222,14 @@ enum Audio {
 
 #[derive(Args)]
 struct Look {
+    /// What to do with the camera movement
     #[arg(long, value_enum, default_value = "smooth")]
     stabilize: Mode,
+    /// What to do with the look of the lens
     #[arg(long, value_enum, default_value = "keep")]
     lens: LensLook,
-    /// Smoothing time in seconds, with --stabilize smooth [default: 0.5]
+    /// Smoothing time in seconds, with --stabilize smooth; larger is steadier
+    /// but needs more crop [default: 0.5]
     #[arg(long, value_parser = positive)]
     smoothness: Option<f64>,
     /// Hold the picture of this time in the input, seconds, with --stabilize
@@ -188,21 +239,26 @@ struct Look {
     /// Largest share of the width and height to give up, percent
     #[arg(long, default_value = "20", value_parser = percent)]
     max_crop: f64,
+    /// What to do where the corrected picture leaves the source
     #[arg(long, value_enum, default_value = "crop")]
     border: Border,
+    /// How the enlargement changes over time
     #[arg(long, value_enum, default_value = "fixed")]
     zoom: Zoom,
+    /// Motion model
     #[arg(long, value_enum, default_value = "auto")]
     warp: Method,
 }
 
 #[derive(Args)]
 struct Encode {
+    /// Video codec; prores needs .mov or .mkv
     #[arg(long, value_enum, default_value = "h264")]
     codec: Codec,
     /// CRF, lower is better [default: 16 for h264, 18 for hevc]
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=51))]
     quality: Option<u32>,
+    /// Sound of the output
     #[arg(long, value_enum, default_value = "copy")]
     audio: Audio,
     /// Output size [default: input size]
@@ -288,12 +344,40 @@ impl Fail {
 
 type Res<T> = Result<T, Fail>;
 
-fn usage(kind: ErrorKind, message: impl std::fmt::Display) -> ! {
-    Cli::command().error(kind, message).exit()
+/// Wrong usage: the reason on stderr and as JSON on stdout.
+fn usage(message: impl std::fmt::Display) -> ! {
+    eprintln!("error: {message}\n\nFor more information, try '--help'.");
+    fail_usage(&message.to_string())
+}
+
+fn fail_usage(message: &str) -> ! {
+    println!(
+        "{}",
+        json!({"error": {"kind": "wrong_usage", "message": message}})
+    );
+    std::process::exit(2)
+}
+
+fn arguments() -> Cli {
+    Cli::try_parse().unwrap_or_else(|e| {
+        // Also prints --help and --version, which are not errors.
+        let _ = e.print();
+        if e.exit_code() == 0 {
+            std::process::exit(0);
+        }
+        if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+            fail_usage("no command given");
+        }
+        // The reason without the usage lines that follow it.
+        let text = e.render().to_string();
+        let reason = text.split("\n\n").next().unwrap_or_default();
+        let words: Vec<&str> = reason.split_whitespace().collect();
+        fail_usage(words.join(" ").trim_start_matches("error: "))
+    })
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let result = match arguments().command {
         Command::Correct {
             input,
             part,
@@ -354,28 +438,19 @@ fn check_paths(inputs: &[&Path], outputs: &[&Path], overwrite: bool) {
     for (k, o) in outputs.iter().enumerate() {
         let name = o.display();
         if inputs.iter().any(|i| real(i) == real(o)) {
-            usage(
-                ErrorKind::ValueValidation,
-                format!("{name} is an input file"),
-            );
+            usage(format!("{name} is an input file"));
         }
         if outputs[..k].iter().any(|p| real(p) == real(o)) {
-            usage(ErrorKind::ValueValidation, format!("{name} is named twice"));
+            usage(format!("{name} is named twice"));
         }
         if o.is_dir() {
-            usage(ErrorKind::ValueValidation, format!("{name} is a directory"));
+            usage(format!("{name} is a directory"));
         }
         if !real(o).parent().is_some_and(Path::is_dir) {
-            usage(
-                ErrorKind::ValueValidation,
-                format!("the directory of {name} does not exist"),
-            );
+            usage(format!("the directory of {name} does not exist"));
         }
         if o.exists() && !overwrite {
-            usage(
-                ErrorKind::ValueValidation,
-                format!("{name} exists; pass --overwrite to replace it"),
-            );
+            usage(format!("{name} exists; pass --overwrite to replace it"));
         }
     }
 }
@@ -388,7 +463,7 @@ fn extension(p: &Path) -> String {
 }
 
 fn check_look(l: &Look) {
-    let conflict = |m: &str| usage(ErrorKind::ArgumentConflict, m);
+    let conflict = |m: &str| usage(m);
     if l.stabilize == Mode::Off && l.lens == LensLook::Keep {
         conflict("--stabilize off with --lens keep changes nothing");
     }
@@ -407,24 +482,18 @@ fn check_encode(e: &Encode, out: &Path) {
         _ => matches!(ext.as_str(), "mp4" | "mov" | "mkv"),
     };
     if !ok {
-        usage(
-            ErrorKind::ValueValidation,
-            format!(
-                "cannot write {:?} to .{ext}; use .mov or .mkv{}",
-                e.codec,
-                if e.codec == Codec::Prores {
-                    ""
-                } else {
-                    " or .mp4"
-                }
-            ),
-        );
+        usage(format!(
+            "cannot write {:?} to .{ext}; use .mov or .mkv{}",
+            e.codec,
+            if e.codec == Codec::Prores {
+                ""
+            } else {
+                " or .mp4"
+            }
+        ));
     }
     if e.codec == Codec::Prores && e.quality.is_some() {
-        usage(
-            ErrorKind::ArgumentConflict,
-            "--quality does not apply to prores",
-        );
+        usage("--quality does not apply to prores");
     }
 }
 
@@ -501,7 +570,8 @@ fn run_analysis(input: &Path, info: &Info, part: &Part, h: &HintArgs) -> Res<Mot
     let good = m.supported();
     if good < 0.5 {
         return Err(Fail::Untrusted(format!(
-            "the camera motion could be estimated for only {:.0}% of the frames",
+            "the camera motion could be estimated for only {:.0}% of the frames; leave out \
+             parts where something covers the picture (--start, --duration, --ignore-region)",
             100.0 * good
         )));
     }
@@ -515,7 +585,7 @@ fn read_motion(path: &Path, input: &Path, info: &Info) -> Res<MotionFile> {
         .map_err(|e| Fail::Input(format!("{name} is not a motion file: {e}")))?;
     if v["tebure_motion"] != VERSION {
         return Err(Fail::Input(format!(
-            "{name} is not a motion file of version {VERSION}"
+            "{name} is not a motion file of this version of tebure; run `tebure analyze` again"
         )));
     }
     let m: MotionFile = serde_json::from_value(v)
@@ -544,6 +614,11 @@ fn estimates(m: &MotionFile, info: &Info) -> Value {
                 let k = info.width as f64 / q.width as f64;
                 let weak = q.support.iter().filter(|&&x| x < 0.5).count();
                 v["weak_frames"] = weak.into();
+                v["rotation_only_frames"] = q
+                    .turns
+                    .as_ref()
+                    .map_or(0, |t| t.share.iter().filter(|&&x| x > 0.5).count())
+                    .into();
                 v["focal_px"] = round(q.lens.f * k).into();
                 v["lens_reliable"] = s.lens_known.into();
                 v["readout_ms"] = round(q.readout / q.fps * 1000.0).into();
@@ -813,10 +888,7 @@ fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<()> {
 
 fn only_analyze(input: &Path, part: &Part, hints: &HintArgs, out: &Out) -> Res<Value> {
     if extension(&out.output) != "json" {
-        usage(
-            ErrorKind::ValueValidation,
-            "the motion file must end in .json",
-        );
+        usage("the motion file must end in .json");
     }
     check_paths(&[input], &[&out.output], out.overwrite);
     let info = read_info(input)?;
@@ -857,10 +929,7 @@ fn preview(
     let sheet = match extension(&out.output).as_str() {
         "png" => true,
         "mp4" => false,
-        e => usage(
-            ErrorKind::ValueValidation,
-            format!("cannot write a preview to .{e}; use .mp4 or .png"),
-        ),
+        e => usage(format!("cannot write a preview to .{e}; use .mp4 or .png")),
     };
     check_paths(&[input, motion], &[&out.output], out.overwrite);
     let info = read_info(input)?;
@@ -873,10 +942,7 @@ fn preview(
     let a = m.times.partition_point(|t| t + base < from - 1e-6);
     let b = m.times.partition_point(|t| t + base < to - 1e-6);
     if a >= b {
-        usage(
-            ErrorKind::ValueValidation,
-            "the motion file has no frames in the requested part",
-        );
+        usage("the motion file has no frames in the requested part");
     }
     let half = 0.5 / info.fps;
     let span = Span {

@@ -6,7 +6,7 @@ use crate::warp::Motion;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Longest side of the analysed picture.
 const SIZE: usize = 1920;
 /// Fewer frames do not show a motion worth correcting.
@@ -158,6 +158,7 @@ fn shot(
     let known = Known {
         focal: hints.focal.map(|f| f * scale),
         readout: hints.readout.map(|r| r * info.fps),
+        shape: None,
     };
     let Some(s) = solve(&tracks, b - a, w as f64, h as f64, known) else {
         return shot;
@@ -176,6 +177,7 @@ fn shot(
         position: s.c.iter().map(|&c| c.into()).collect(),
         points: s.points,
         support: Vec::new(),
+        turns: None,
     };
     m.check(&tracks);
     if m.supported() > 0.0 {

@@ -479,6 +479,8 @@ pub struct Known {
     pub focal: Option<f64>,
     /// Readout as a fraction of the frame interval.
     pub readout: Option<f64>,
+    /// Distortion k1 and k2.
+    pub shape: Option<(f64, f64)>,
 }
 
 /// Weight that pins a known value.
@@ -512,6 +514,16 @@ impl Problem<'_> {
         let (a, b) = (w / 0.25, w / 0.1);
         let pin = |x: Option<f64>| if x.is_some() { P_KNOWN } else { 0.1 };
         let (pf, pr) = (pin(self.known.focal), pin(self.known.readout));
+        if let Some((k1, k2)) = self.known.shape {
+            let e = SMatrix::from([[
+                (s.lens.f / self.known.focal.unwrap_or(self.width)).ln() * pf,
+                (s.lens.k1 - k1) * P_KNOWN,
+                (s.lens.k2 - k2) * P_KNOWN,
+                (s.readout - self.known.readout.unwrap_or(0.5)) * pr,
+            ]]);
+            let d = SMatrix::<f64, GLOBALS, 1>::new(pf, P_KNOWN, P_KNOWN, pr);
+            return (e, SMatrix::from_diagonal(&d));
+        }
         let e = SMatrix::from([[
             (s.lens.f / self.known.focal.unwrap_or(self.width)).ln() * pf,
             (s.lens.k1 - 1.0 / 6.0) * a,
@@ -898,6 +910,37 @@ pub fn split(tracks: Vec<Vec<Obs>>) -> Vec<Vec<Obs>> {
     }
     out.retain(|t| t.len() >= MIN_TRACK);
     out
+}
+
+/// Camera orientation alone, with a known lens and readout. Coarser than
+/// [`solve`] where the camera moved, but it cannot be led astray by things that
+/// move through the picture as easily.
+pub fn turns(tracks: &[Vec<Obs>], frames: usize, height: f64, lens: Lens, readout: f64) -> Vec<M3> {
+    let width = 2.0 * lens.cx;
+    let unit = width.max(height) / 1920.0;
+    let mut pb = Problem {
+        tracks,
+        keep: vec![true; tracks.len()],
+        height,
+        scale: 3.0 * unit,
+        translation: false,
+        width,
+        known: Known {
+            focal: Some(lens.f),
+            readout: Some(readout),
+            shape: Some((lens.k1, lens.k2)),
+        },
+        tol: 1e-4,
+        enough: 0.0,
+    };
+    let mut s = initial(tracks, frames, lens);
+    s.readout = readout;
+    for _ in 0..2 {
+        pb.run(&mut s, 30);
+        let e = pb.track_errors(&s);
+        pb.scale = median(e).max(0.5 * unit);
+    }
+    s.r
 }
 
 /// Estimate lens, readout and camera motion. `tracks` must come from [`split`],

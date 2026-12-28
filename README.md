@@ -45,14 +45,16 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 
 ## For agents
 
-- One JSON result on stdout; progress on stderr. `--report` also writes the
+- `tebure --help` explains the steps, the result and the exit codes.
+- One JSON result on stdout, also for errors; progress on stderr. `--report` also writes the
   values of every frame.
 - Exit codes: 0 done, 2 wrong usage, 3 unreadable input, 4 no trustworthy result,
   5 output failed. Nothing is written unless the exit code is 0.
 - Only the named files are written, and existing files only with `--overwrite`.
 - The estimate is checked against the footage. Where it does not steady the
-  picture (`weak_frames`), the correction fades out; when that is most of the
-  video, the exit code is 4.
+  picture, an estimate of the rotation alone takes over
+  (`rotation_only_frames`). Where that fails too (`weak_frames`), the correction
+  fades out; when that is most of the video, the exit code is 4.
 - Size, frame times, bit depth, colour tags, metadata and audio are kept.
 
 ## Limits

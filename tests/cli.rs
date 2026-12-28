@@ -158,7 +158,7 @@ fn version_goes_to_stdout() {
 }
 
 #[test]
-fn usage_errors_exit_2_with_empty_stdout_and_write_nothing() {
+fn usage_errors_exit_2_and_write_nothing() {
     let d = Dir::new("usage");
     let (a, b, c) = (d.at("in.mp4"), d.at("out.mp4"), d.at("old.mp4"));
     std::fs::write(&a, "x").unwrap();
@@ -196,7 +196,9 @@ fn usage_errors_exit_2_with_empty_stdout_and_write_nothing() {
     for args in cases {
         let out = tebure(&args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(out.stdout.is_empty(), "{args:?}");
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "wrong_usage", "{args:?}");
+        assert!(!v["error"]["message"].as_str().unwrap().is_empty());
     }
     assert_eq!(d.names(), ["in.mp4", "old.mp4"]);
     assert_eq!(std::fs::read(&c).unwrap(), b"old");

@@ -1,7 +1,7 @@
 //! Virtual camera path and the output-to-source mapping.
 use crate::lens::Lens;
 use crate::so3::{M3, V3, exp, log};
-use crate::solve::{Obs, ScenePoint, Segment, pose, segments};
+use crate::solve::{Obs, ScenePoint, Segment, pose, segments, turns};
 use crate::video::Format;
 use nalgebra::Vector2;
 use serde::{Deserialize, Serialize};
@@ -18,19 +18,72 @@ pub struct Motion {
     /// Sensor readout as a fraction of the frame interval.
     pub readout: f64,
     /// Spline control points of the camera orientation (rows) and position.
-    pub rotation: Vec<[[f64; 3]; 3]>,
+    pub rotation: Vec<Rows>,
     pub position: Vec<[f64; 3]>,
     pub points: Vec<ScenePoint>,
     /// How far the estimate explains the picture at every frame, 0 to 1.
     pub support: Vec<f64>,
+    /// Camera orientation alone, and its share per frame: it takes over where
+    /// the full estimate fails.
+    pub turns: Option<Turns>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Turns {
+    pub rotation: Vec<Rows>,
+    /// Share per frame, 0 to 1.
+    pub share: Vec<f64>,
+}
+
+/// Rows of a rotation matrix.
+pub type Rows = [[f64; 3]; 3];
 
 impl Motion {
     /// Check the estimate against the tracks themselves, including those the
     /// solver rejected: a correct motion steadies them. Where something covers
     /// the picture, following it as if it were the scene shakes them instead.
     pub fn check(&mut self, tracks: &[Vec<Obs>]) {
-        self.support = vec![1.0; self.rotation.len()];
+        self.turns = None;
+        let full = self.steadies(tracks);
+        let hold = |v: &[f64]| ease(v, 0.12 * self.fps);
+        self.support = hold(&full);
+        if self.support.iter().all(|&x| x > 0.99) {
+            return;
+        }
+        let r = turns(
+            tracks,
+            self.rotation.len(),
+            self.height as f64,
+            self.lens,
+            self.readout,
+        );
+        let r: Vec<Rows> = r
+            .iter()
+            .map(|r| std::array::from_fn(|i| std::array::from_fn(|j| r[(i, j)])))
+            .collect();
+        let mut plain = self.clone();
+        plain.rotation = r.clone();
+        plain.position.iter_mut().for_each(|c| *c = [0.0; 3]);
+        plain.points.clear();
+        let plain = plain.steadies(tracks);
+        // Change over only for a clear gain, and gradually.
+        let keep: Vec<f64> = full
+            .iter()
+            .zip(&plain)
+            .map(|(a, b)| if *b > a + 0.1 { 0.0 } else { 1.0 })
+            .collect();
+        let share: Vec<f64> = hold(&keep).iter().map(|x| 1.0 - x).collect();
+        let best: Vec<f64> = (0..full.len())
+            .map(|i| full[i] * (1.0 - share[i]) + plain[i] * share[i])
+            .collect();
+        self.support = hold(&best);
+        self.turns = Some(Turns { rotation: r, share });
+    }
+
+    /// How far the estimate steadies the tracks around every frame, 0 to 1.
+    fn steadies(&self, tracks: &[Vec<Obs>]) -> Vec<f64> {
+        let mut m = self.clone();
+        m.support = vec![1.0; m.rotation.len()];
         let o = Options {
             stabilize: Stabilize::Smooth(0.5),
             rectilinear: false,
@@ -40,8 +93,8 @@ impl Motion {
             rotation: false,
             area: (self.width as f64, self.height as f64),
         };
-        let e = Warp::new(self.clone(), &o).map_or(Vec::new(), |w| w.shake(tracks));
-        let share: Vec<f64> = (0..e.len())
+        let e = Warp::new(m, &o).map_or(Vec::new(), |w| w.shake(tracks));
+        (0..e.len())
             .map(|i| {
                 let near = &e[i.saturating_sub(4)..(i + 5).min(e.len())];
                 let sum = |f: &dyn Fn(&(f64, f64, usize)) -> f64| {
@@ -52,8 +105,7 @@ impl Motion {
                 ((1.0 - left) / 0.3).clamp(0.0, 1.0)
             })
             .map(|x| if x.is_finite() { x } else { 0.0 })
-            .collect();
-        self.support = ease(&share, 0.12 * self.fps);
+            .collect()
     }
 
     /// Share of the frames whose estimate can be used.
@@ -104,6 +156,8 @@ pub struct Warp {
     /// Enlargement per frame.
     pub zoom: Vec<f64>,
     area: (f64, f64),
+    /// The same with camera orientation alone, and its share per frame.
+    other: Option<(Box<Warp>, Vec<f64>)>,
     /// Applied share per frame of the smoothing time, or of the correction
     /// towards a fixed orientation.
     pub strength: Vec<f64>,
@@ -227,6 +281,20 @@ impl Warp {
         if matches!(o.stabilize, Stabilize::Off) {
             m.readout = 0.0;
         }
+        let other = m.turns.take().map(|t| {
+            let mut p = m.clone();
+            p.rotation = t.rotation;
+            p.position.iter_mut().for_each(|c| *c = [0.0; 3]);
+            p.points.clear();
+            (Box::new(Warp::path(p, o)), t.share)
+        });
+        let mut w = Warp::path(m, o);
+        w.other = other;
+        w.fit(o)?;
+        Ok(w)
+    }
+
+    fn path(m: Motion, o: &Options) -> Self {
         let r: Vec<M3> = m
             .rotation
             .iter()
@@ -261,13 +329,13 @@ impl Warp {
             out_lens,
             zoom: vec![1.0; n],
             area: o.area,
+            other: None,
             strength: vec![1.0; n],
             travel: vec![1.0; n],
         };
         w.trust = w.each(&|i| w.trust(i));
         w.limit_travel();
-        w.fit(o)?;
-        Ok(w)
+        w
     }
 
     fn each<T: Send>(&self, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
@@ -434,6 +502,22 @@ impl Warp {
 
     /// Source positions of output positions, both in analysis px.
     fn map(&self, i: usize, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
+        match &self.other {
+            Some((o, share)) if share[i] > 0.0 => {
+                let (a, b) = (
+                    self.own(i, strength, zoom, at),
+                    o.own(i, strength, zoom, at),
+                );
+                a.iter()
+                    .zip(b)
+                    .map(|(a, b)| a + (b - a) * share[i])
+                    .collect()
+            }
+            _ => self.own(i, strength, zoom, at),
+        }
+    }
+
+    fn own(&self, i: usize, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
         let (rv, cv, cw) = self.virtual_pose(i, strength);
         let mut lens = self.out_lens;
         lens.f *= zoom;
