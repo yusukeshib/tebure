@@ -228,28 +228,32 @@ impl Warp {
         self.r.len()
     }
 
-    fn virtual_pose(&self, i: usize, strength: f64) -> (M3, V3) {
+    /// Orientation, position, and the position wanted before [`Self::limit_travel`].
+    fn virtual_pose(&self, i: usize, strength: f64) -> (M3, V3, V3) {
+        let t = self.travel[i];
         match self.target {
             // A shorter smoothing time gives up slow movement first and still
             // removes the fast shake.
             Target::Smooth(s) => {
                 let s = s * strength;
-                let (r, c) = smooth(&self.real, i, s);
-                let t = self.travel[i];
+                let (r, cw) = smooth(&self.real, i, s);
                 (
                     r,
                     if t < 1.0 {
                         smooth(&self.real, i, s * t).1
                     } else {
-                        c
+                        cw
                     },
+                    cw,
                 )
             }
             Target::Fixed(rw, cw) => {
                 let (r, c) = self.real[i];
+                let d = (cw - c) * strength;
                 (
                     r * exp(&(log(&(r.transpose() * rw)) * strength)),
-                    c + (cw - c) * (strength * self.travel[i]),
+                    c + d * t,
+                    c + d,
                 )
             }
         }
@@ -335,7 +339,7 @@ impl Warp {
     fn limit_travel(&mut self) {
         let (w, h) = (self.m.width as f64, self.m.height as f64);
         let limit = self.each(&|i| {
-            let (rv, _) = self.virtual_pose(i, 1.0);
+            let (rv, _, _) = self.virtual_pose(i, 1.0);
             let c = self.real[i].1;
             let near = self.near(i, &rv, &c, &self.out_lens);
             // Largest departure of inverse depth from a tilted plane.
@@ -369,14 +373,17 @@ impl Warp {
 
     /// Source positions of output positions, both in analysis px.
     fn map(&self, i: usize, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
-        let (rv, cv) = self.virtual_pose(i, strength);
+        let (rv, cv, cw) = self.virtual_pose(i, strength);
         let mut lens = self.out_lens;
         lens.f *= zoom;
         let near = self.near(i, &rv, &cv, &lens);
+        // The rest of the way to the wanted position, at average depth only: that
+        // steadies the picture without bending it.
+        let rest = (cv - cw) * near.average;
         let h = self.m.height as f64;
         at.iter()
             .map(|q| {
-                let d = rv * lens.unproject(q);
+                let d = rv * lens.unproject(q) - rest;
                 let rho = near.at(&(q / self.m.width as f64));
                 let mut y = q.y;
                 let mut out = *q;
