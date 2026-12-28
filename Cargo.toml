@@ -17,3 +17,5 @@ exclude = [".github/", "tests/"]
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 nalgebra = "0.35.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"

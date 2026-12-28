@@ -38,7 +38,22 @@ struct State {
     pts: Vec<Point>,
 }
 
+/// A static scene point seen in frames `first..=last`.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ScenePoint {
+    pub dir: [f64; 3],
+    pub anchor: [f64; 3],
+    pub rho: f64,
+    pub first: usize,
+    pub last: usize,
+    /// Median reprojection error, px.
+    pub err: f64,
+    /// Standard deviation of `rho`.
+    pub sd: f64,
+}
+
 pub struct Solution {
+    pub points: Vec<ScenePoint>,
     pub lens: Lens,
     /// Sensor readout time as a fraction of the frame interval.
     pub readout: f64,
@@ -100,27 +115,44 @@ struct Jac {
 
 /// Relative rotation vectors from a knot to its spline neighbours, with the
 /// inverse Jacobians the derivatives need.
-struct Segment {
+pub struct Segment {
     phi: [V3; 4],
     jri: [M3; 4],
     jli: [M3; 4],
 }
 
+pub fn segments(r: &[M3]) -> Vec<Segment> {
+    let n = r.len();
+    (0..n)
+        .map(|b| {
+            let phi: [V3; 4] = std::array::from_fn(|o| {
+                log(&(r[b].transpose() * r[(b + o).saturating_sub(1).min(n - 1)]))
+            });
+            Segment {
+                jri: phi.map(|p| jr_inv(&p)),
+                jli: phi.map(|p| jr_inv(&-p)),
+                phi,
+            }
+        })
+        .collect()
+}
+
+/// Camera orientation and position at a fractional frame time.
+pub fn pose(seg: &[Segment], r: &[M3], c: &[V3], u: f64) -> (M3, V3) {
+    let n = r.len();
+    let u = u.clamp(0.0, (n - 1) as f64);
+    let b = u.floor() as usize;
+    let w = spline(u - b as f64).0;
+    let psi: V3 = (0..4).map(|o| seg[b].phi[o] * w[o]).sum();
+    let pos = (0..4)
+        .map(|o| c[(b + o).saturating_sub(1).min(n - 1)] * w[o])
+        .sum();
+    (r[b] * exp(&psi), pos)
+}
+
 impl State {
     fn segments(&self) -> Vec<Segment> {
-        let n = self.r.len();
-        (0..n)
-            .map(|b| {
-                let phi: [V3; 4] = std::array::from_fn(|o| {
-                    log(&(self.r[b].transpose() * self.r[(b + o).saturating_sub(1).min(n - 1)]))
-                });
-                Segment {
-                    jri: phi.map(|p| jr_inv(&p)),
-                    jli: phi.map(|p| jr_inv(&-p)),
-                    phi,
-                }
-            })
-            .collect()
+        segments(&self.r)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -717,8 +749,7 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
         mk(half / 60f64.to_radians(), 0.0, 0.0),
     ];
     let unit = width / 1920.0;
-    let mut runs = Vec::new();
-    for lens in starts {
+    let start = |lens: Lens| {
         let mut pb = Problem {
             tracks,
             keep: vec![true; tracks.len()],
@@ -747,9 +778,12 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
             *c = -d;
         }
         let (cost2, b2, _) = pb.run(&mut t, 60);
-        runs.push((cost, s, a + b));
-        runs.push((cost2, t, b2));
-    }
+        [(cost, s, a + b), (cost2, t, b2)]
+    };
+    let mut runs: Vec<_> = std::thread::scope(|sc| {
+        let hs = starts.map(|l| sc.spawn(move || start(l)));
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
     let summary = runs.iter().map(|r| (r.1.lens.f, r.0)).collect();
     runs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (_, mut s, mut iterations) = runs.swap_remove(0);
@@ -828,7 +862,33 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
     let e = pb.track_errors(&s);
     let median_px = median(pb.active().iter().map(|&j| e[j]).collect());
     let kept = pb.active().len();
+    let seg = s.segments();
+    let depth_sd = |j: usize, err: f64| {
+        let info: f64 = tracks[j]
+            .iter()
+            .map(|o| s.eval(&seg, j, o, height, true).pt.column(2).norm_squared())
+            .sum();
+        s.pts[j].lr.exp() * err.max(0.05 * unit) / (info + 1e-12).sqrt()
+    };
+    let points = pb
+        .active()
+        .iter()
+        .map(|&j| ScenePoint {
+            dir: s.pts[j].dir.into(),
+            anchor: s.pts[j].anchor.into(),
+            rho: if pb.translation {
+                s.pts[j].lr.exp()
+            } else {
+                0.0
+            },
+            first: tracks[j][0].frame,
+            last: tracks[j][tracks[j].len() - 1].frame,
+            err: e[j],
+            sd: depth_sd(j, e[j]),
+        })
+        .collect();
     Some(Solution {
+        points,
         lens: s.lens,
         readout: s.readout,
         r: s.r,

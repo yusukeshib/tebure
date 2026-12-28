@@ -2,7 +2,7 @@
 use crate::so3::V3;
 use nalgebra::{Matrix2x3, Vector2};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Lens {
     /// Focal length in pixels.
     pub f: f64,

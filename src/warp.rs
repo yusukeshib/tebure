@@ -1,0 +1,535 @@
+//! Virtual camera path and the output-to-source mapping.
+use crate::lens::Lens;
+use crate::so3::{M3, V3, exp, log};
+use crate::solve::{ScenePoint, Segment, pose, segments};
+use nalgebra::Vector2;
+use serde::{Deserialize, Serialize};
+
+type P2 = Vector2<f64>;
+
+/// Everything the renderer needs. Lengths are in analysis pixels.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Motion {
+    pub width: usize,
+    pub height: usize,
+    pub fps: f64,
+    pub lens: Lens,
+    /// Sensor readout as a fraction of the frame interval.
+    pub readout: f64,
+    /// Spline control points of the camera orientation (rows) and position.
+    pub rotation: Vec<[[f64; 3]; 3]>,
+    pub position: Vec<[f64; 3]>,
+    pub points: Vec<ScenePoint>,
+}
+
+pub enum Stabilize {
+    /// Gaussian smoothing with this standard deviation in seconds.
+    Smooth(f64),
+    /// Hold the mean orientation.
+    Lock,
+    Off,
+}
+
+pub struct Options {
+    pub stabilize: Stabilize,
+    pub rectilinear: bool,
+    /// Largest enlargement, for example 1.25.
+    pub max_zoom: f64,
+    /// Leave uncovered areas black instead of weakening the correction.
+    pub black: bool,
+}
+
+enum Target {
+    Smooth(f64),
+    Fixed(M3, V3),
+}
+
+pub struct Warp {
+    m: Motion,
+    r: Vec<M3>,
+    c: Vec<V3>,
+    seg: Vec<Segment>,
+    /// Real camera at the middle of each frame.
+    real: Vec<(M3, V3)>,
+    target: Target,
+    /// Trust in each scene point per frame: its index and weight.
+    trust: Vec<Vec<(usize, f64)>>,
+    out_lens: Lens,
+    pub zoom: f64,
+    /// Applied share per frame of the smoothing time, or of the correction
+    /// towards a fixed orientation.
+    pub strength: Vec<f64>,
+    /// Further share for the camera position.
+    pub travel: Vec<f64>,
+}
+
+/// Frames over which a scene point fades in and out of the depth estimate.
+const FADE: f64 = 15.0;
+/// Output positions are computed on this grid (analysis px) and interpolated.
+const CELL: f64 = 32.0;
+/// Largest bend from depth differences, as a share of the picture width.
+const MAX_BEND: f64 = 0.003;
+
+/// Smooth curve that stays below `limit`.
+fn ease(limit: &[f64], sigma: f64) -> Vec<f64> {
+    let g = gauss(sigma);
+    let (r, n) = (g.len() as i64, limit.len() as i64);
+    let at = |v: &[f64], k: i64| v[k.clamp(0, n - 1) as usize];
+    let low: Vec<f64> = (0..n)
+        .map(|i| (i - r..=i + r).map(|k| at(limit, k)).fold(1.0, f64::min))
+        .collect();
+    (0..n)
+        .map(|i| {
+            (1 - r..r)
+                .map(|k| g[k.unsigned_abs() as usize] * at(&low, i + k))
+                .sum()
+        })
+        .collect()
+}
+
+fn bisect(mut bad: f64, mut good: f64, ok: &dyn Fn(f64) -> bool) -> f64 {
+    for _ in 0..12 {
+        let m = 0.5 * (bad + good);
+        if ok(m) { good = m } else { bad = m }
+    }
+    good
+}
+
+/// Smooth inverse depth over the picture, from scattered points.
+struct Depth {
+    /// Position (picture widths), inverse depth, weight.
+    points: Vec<(P2, f64, f64)>,
+    weight: f64,
+    average: f64,
+}
+
+impl Depth {
+    fn at(&self, x: &P2) -> f64 {
+        let mut a = 0.02 * self.weight;
+        let mut b = a * self.average;
+        for (p, rho, w) in &self.points {
+            let k = w * kernel(&(p - x));
+            a += k;
+            b += k * rho;
+        }
+        b / a
+    }
+}
+
+/// Reach of a scene point's depth over the picture; distance in picture widths.
+fn kernel(d: &P2) -> f64 {
+    1.0 / (1.0 + d.norm_squared() / 0.01).powi(2)
+}
+
+fn gauss(sigma: f64) -> Vec<f64> {
+    let n = (3.0 * sigma).ceil() as usize;
+    let w: Vec<f64> = (0..=n)
+        .map(|k| (-0.5 * (k as f64 / sigma.max(1e-9)).powi(2)).exp())
+        .collect();
+    let s = w[0] + 2.0 * w[1..].iter().sum::<f64>();
+    w.iter().map(|x| x / s).collect()
+}
+
+/// Pose `i` of the path smoothed with a Gaussian of `sigma` frames.
+fn smooth(p: &[(M3, V3)], i: usize, sigma: f64) -> (M3, V3) {
+    let n = p.len() as i64;
+    if sigma < 0.05 {
+        return p[i];
+    }
+    let w = gauss(sigma);
+    // Mirror the motion through the end poses, so that the ends do not lag.
+    let at = |k: i64| -> (M3, V3) {
+        let m = k.clamp(0, n - 1);
+        if m == k {
+            return p[k as usize];
+        }
+        let (e, q) = (p[m as usize], p[(2 * m - k).clamp(0, n - 1) as usize]);
+        (e.0 * q.0.transpose() * e.0, e.1 * 2.0 - q.1)
+    };
+    let r0 = p[i].0;
+    let (mut a, mut c) = (V3::zeros(), p[i].1 * w[0]);
+    for (k, w) in w.iter().enumerate().skip(1) {
+        for j in [i as i64 - k as i64, i as i64 + k as i64] {
+            let q = at(j);
+            a += log(&(r0.transpose() * q.0)) * *w;
+            c += q.1 * *w;
+        }
+    }
+    (r0 * exp(&a), c)
+}
+
+fn mean(p: &[(M3, V3)]) -> (M3, V3) {
+    let n = p.len() as f64;
+    let mut r = p[p.len() / 2].0;
+    for _ in 0..10 {
+        let d: V3 = p.iter().map(|q| log(&(r.transpose() * q.0))).sum::<V3>() / n;
+        r *= exp(&d);
+    }
+    (r, p.iter().map(|q| q.1).sum::<V3>() / n)
+}
+
+impl Warp {
+    pub fn new(m: Motion, o: &Options) -> Self {
+        let r: Vec<M3> = m
+            .rotation
+            .iter()
+            .map(|r| M3::from_fn(|i, j| r[i][j]))
+            .collect();
+        let c: Vec<V3> = m.position.iter().map(|&c| c.into()).collect();
+        let seg = segments(&r);
+        let real: Vec<_> = (0..r.len()).map(|i| pose(&seg, &r, &c, i as f64)).collect();
+        let target = match o.stabilize {
+            Stabilize::Smooth(s) => Target::Smooth(s * m.fps),
+            Stabilize::Lock => {
+                let (r, c) = mean(&real);
+                Target::Fixed(r, c)
+            }
+            Stabilize::Off => Target::Smooth(0.0),
+        };
+        let mut out_lens = m.lens;
+        if o.rectilinear {
+            (out_lens.k1, out_lens.k2) = (1.0 / 3.0, 2.0 / 15.0);
+        }
+        let n = r.len();
+        let mut w = Warp {
+            m,
+            r,
+            c,
+            seg,
+            real,
+            target,
+            trust: Vec::new(),
+            out_lens,
+            zoom: 1.0,
+            strength: vec![1.0; n],
+            travel: vec![1.0; n],
+        };
+        w.trust = w.each(&|i| w.trust(i));
+        w.limit_travel();
+        w.fit(o);
+        w
+    }
+
+    fn each<T: Send>(&self, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+        let n = self.frames();
+        let t = std::thread::available_parallelism().map_or(4, |x| x.get());
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..n)
+                .step_by(n.div_ceil(t))
+                .map(|a| {
+                    sc.spawn(move || (a..(a + n.div_ceil(t)).min(n)).map(f).collect::<Vec<_>>())
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    pub fn frames(&self) -> usize {
+        self.r.len()
+    }
+
+    fn virtual_pose(&self, i: usize, strength: f64) -> (M3, V3) {
+        match self.target {
+            // A shorter smoothing time gives up slow movement first and still
+            // removes the fast shake.
+            Target::Smooth(s) => {
+                let s = s * strength;
+                let (r, c) = smooth(&self.real, i, s);
+                let t = self.travel[i];
+                (
+                    r,
+                    if t < 1.0 {
+                        smooth(&self.real, i, s * t).1
+                    } else {
+                        c
+                    },
+                )
+            }
+            Target::Fixed(rw, cw) => {
+                let (r, c) = self.real[i];
+                (
+                    r * exp(&(log(&(r.transpose() * rw)) * strength)),
+                    c + (cw - c) * (strength * self.travel[i]),
+                )
+            }
+        }
+    }
+
+    /// Weights of the scene points around frame `i`: faded in and out over time,
+    /// and low where the depth is uncertain or disagrees with the surroundings
+    /// (moving things); one such point would bend the picture around it.
+    fn trust(&self, i: usize) -> Vec<(usize, f64)> {
+        let (r, c) = self.real[i];
+        let size = self.m.width as f64;
+        let mut p: Vec<(usize, P2, f64, f64)> = Vec::new();
+        for (j, q) in self.m.points.iter().enumerate() {
+            let away = (q.first as f64 - i as f64)
+                .max(i as f64 - q.last as f64)
+                .max(0.0);
+            let v = V3::from(q.dir) - (c - V3::from(q.anchor)) * q.rho;
+            let ray = r.transpose() * v;
+            if away >= FADE || q.rho == 0.0 || ray.z < 0.1 * v.norm() {
+                continue;
+            }
+            let fade = 0.5 + 0.5 * (std::f64::consts::PI * away / FADE).cos();
+            let e = q.err * 1920.0 / size;
+            p.push((
+                j,
+                self.m.lens.project(&ray).p / size,
+                q.rho / v.norm(),
+                fade / (1.0 + e * e),
+            ));
+        }
+        let middle = |v: &mut Vec<(f64, f64)>| {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let half = 0.5 * v.iter().map(|x| x.1).sum::<f64>();
+            let mut s = 0.0;
+            v.iter()
+                .find(|x| {
+                    s += x.1;
+                    s >= half
+                })
+                .map_or(0.0, |x| x.0)
+        };
+        let all = middle(&mut p.iter().map(|x| (x.2, x.3)).collect());
+        for x in &mut p {
+            x.3 /= 1.0 + (self.m.points[x.0].sd / (0.3 * all + 1e-12)).powi(2);
+        }
+        p.iter()
+            .map(|&(j, at, rho, w)| {
+                let mut near: Vec<_> = p.iter().map(|q| (q.2, q.3 * kernel(&(q.1 - at)))).collect();
+                let m = middle(&mut near);
+                let spread = middle(&mut near.iter().map(|q| ((q.0 - m).abs(), q.1)).collect());
+                let e = (rho - m) / (2.0 * spread + 0.1 * all + 1e-12);
+                (j, w / (1.0 + e * e).powi(2))
+            })
+            .collect()
+    }
+
+    /// Scene points as seen by the virtual camera of frame `i`.
+    fn near(&self, i: usize, rv: &M3, cv: &V3, lens: &Lens) -> Depth {
+        let size = self.m.width as f64;
+        let points: Vec<_> = self.trust[i]
+            .iter()
+            .filter_map(|&(j, w)| {
+                let p = &self.m.points[j];
+                let v = V3::from(p.dir) - (cv - V3::from(p.anchor)) * p.rho;
+                let l = v.norm();
+                let ray = rv.transpose() * v;
+                (ray.z > 0.1 * l).then(|| (lens.project(&ray).p / size, p.rho / l, w))
+            })
+            .collect();
+        let weight = 1e-9 + points.iter().map(|p| p.2).sum::<f64>();
+        let average = points.iter().map(|p| p.1 * p.2).sum::<f64>() / weight;
+        Depth {
+            points,
+            weight,
+            average,
+        }
+    }
+
+    /// Following the wanted camera position moves near things against far ones.
+    /// Beyond a hand's shake (a turning car, a walk around a corner) that bends
+    /// the picture, because depth between the scene points is a guess. Shorten
+    /// the smoothing of the position there.
+    fn limit_travel(&mut self) {
+        let (w, h) = (self.m.width as f64, self.m.height as f64);
+        let limit = self.each(&|i| {
+            let (rv, _) = self.virtual_pose(i, 1.0);
+            let c = self.real[i].1;
+            let near = self.near(i, &rv, &c, &self.out_lens);
+            // Largest departure of inverse depth from a tilted plane.
+            let grid: Vec<(f64, f64, f64)> = (0..45)
+                .map(|k| {
+                    let (x, y) = ((k % 9) as f64 / 8.0, (k / 9) as f64 / 4.0);
+                    (x - 0.5, y - 0.5, near.at(&P2::new(x, y * h / w)))
+                })
+                .collect();
+            let sum = |f: &dyn Fn(&(f64, f64, f64)) -> f64| grid.iter().map(f).sum::<f64>();
+            let a = sum(&|g| g.2) / 45.0;
+            let bx = sum(&|g| g.0 * g.2) / sum(&|g| g.0 * g.0);
+            let by = sum(&|g| g.1 * g.2) / sum(&|g| g.1 * g.1);
+            let bend = grid
+                .iter()
+                .map(|g| (g.2 - a - bx * g.0 - by * g.1).abs())
+                .fold(0.0, f64::max);
+            let allowed = MAX_BEND * w / (self.m.lens.f * bend + 1e-12);
+            let moved = |t: f64| match self.target {
+                Target::Smooth(s) => (smooth(&self.real, i, s * t).1 - c).norm(),
+                Target::Fixed(_, cw) => (cw - c).norm() * t,
+            };
+            if moved(1.0) <= allowed {
+                1.0
+            } else {
+                bisect(1.0, 0.0, &|t| moved(t) <= allowed)
+            }
+        });
+        self.travel = ease(&limit, 0.4 * self.m.fps);
+    }
+
+    /// Source positions of output positions, both in analysis px.
+    fn map(&self, i: usize, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
+        let (rv, cv) = self.virtual_pose(i, strength);
+        let mut lens = self.out_lens;
+        lens.f *= zoom;
+        let near = self.near(i, &rv, &cv, &lens);
+        let h = self.m.height as f64;
+        at.iter()
+            .map(|q| {
+                let d = rv * lens.unproject(q);
+                let rho = near.at(&(q / self.m.width as f64));
+                let mut y = q.y;
+                let mut out = *q;
+                for _ in 0..5 {
+                    let u = i as f64 + self.m.readout * (y / h - 0.5);
+                    let (r, c) = pose(&self.seg, &self.r, &self.c, u);
+                    out = self
+                        .m
+                        .lens
+                        .project(&(r.transpose() * (d - (c - cv) * rho)))
+                        .p;
+                    if (out.y - y).abs() < 1e-3 {
+                        break;
+                    }
+                    y = out.y.clamp(-h, 2.0 * h);
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn border(&self, n: usize) -> Vec<P2> {
+        let (w, h) = (self.m.width as f64 - 1.0, self.m.height as f64 - 1.0);
+        let t = |k: usize| k as f64 / n as f64;
+        let mut v: Vec<P2> = (0..n).map(|k| P2::new(w * t(k), 0.0)).collect();
+        v.extend((0..n).map(|k| P2::new(w, h * t(k))));
+        v.extend((0..n).map(|k| P2::new(w * (1.0 - t(k)), h)));
+        v.extend((0..n).map(|k| P2::new(0.0, h * (1.0 - t(k)))));
+        v
+    }
+
+    fn covered(&self, i: usize, strength: f64, zoom: f64, border: &[P2]) -> bool {
+        let (w, h) = (self.m.width as f64 - 0.5, self.m.height as f64 - 0.5);
+        self.map(i, strength, zoom, border)
+            .iter()
+            .all(|p| p.x >= -0.5 && p.y >= -0.5 && p.x <= w && p.y <= h)
+    }
+
+    /// Smallest enlargement that covers every frame; where the limit is not
+    /// enough, weaken the correction smoothly around those frames.
+    fn fit(&mut self, o: &Options) {
+        let border = self.border(16);
+        if !o.black {
+            let z = o.max_zoom;
+            let limit = self.each(&|i| {
+                if self.covered(i, 1.0, z, &border) {
+                    1.0
+                } else {
+                    bisect(1.0, 0.0, &|a| self.covered(i, a, z, &border))
+                }
+            });
+            if limit.iter().any(|&a| a < 1.0) {
+                self.strength = ease(&limit, 0.4 * self.m.fps);
+            }
+        }
+        let need = self.each(&|i| {
+            let a = self.strength[i];
+            if self.covered(i, a, 1.0, &border) {
+                1.0
+            } else {
+                bisect(1.0, o.max_zoom, &|z| self.covered(i, a, z, &border))
+            }
+        });
+        self.zoom = need.into_iter().fold(1.0, f64::max);
+    }
+
+    /// Edge of the output picture in the source, analysis px.
+    pub fn boundary(&self, i: usize) -> Vec<P2> {
+        self.map(i, self.strength[i], self.zoom, &self.border(48))
+    }
+
+    /// Resample a yuv420p frame of any size with the source aspect ratio.
+    pub fn render(&self, i: usize, src: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let (gw, gh) = (
+            (self.m.width as f64 / CELL).ceil() as usize + 1,
+            (self.m.height as f64 / CELL).ceil() as usize + 1,
+        );
+        let grid: Vec<P2> = (0..gw * gh)
+            .map(|k| P2::new((k % gw) as f64, (k / gw) as f64) * CELL)
+            .collect();
+        let t = std::thread::available_parallelism().map_or(4, |x| x.get());
+        let map: Vec<P2> = std::thread::scope(|sc| {
+            let hs: Vec<_> = grid
+                .chunks(grid.len().div_ceil(t))
+                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom, c)))
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let s = self.m.width as f64 / w as f64;
+        let mut out = vec![0u8; src.len()];
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (oy, oc) = out.split_at_mut(w * h);
+        let (ou, ov) = oc.split_at_mut(cw * ch);
+        let (sy, sc_) = src.split_at(w * h);
+        let (su, sv) = sc_.split_at(cw * ch);
+        // Chroma sits on even columns and between rows.
+        for (o, src, w, h, step, dy, black) in [
+            (oy, sy, w, h, 1.0, 0.0, 16),
+            (ou, su, cw, ch, 2.0, 0.5, 128),
+            (ov, sv, cw, ch, 2.0, 0.5, 128),
+        ] {
+            let rows = h.div_ceil(t);
+            std::thread::scope(|sc| {
+                for (b, chunk) in o.chunks_mut(rows * w).enumerate() {
+                    let map = &map;
+                    sc.spawn(move || {
+                        for (r, line) in chunk.chunks_mut(w).enumerate() {
+                            let y = (((b * rows + r) as f64 * step + dy + 0.5) * s - 0.5) / CELL;
+                            let gy = (y.max(0.0) as usize).min(gh - 2);
+                            let fy = y - gy as f64;
+                            for (x, o) in line.iter_mut().enumerate() {
+                                let x = ((x as f64 * step + 0.5) * s - 0.5) / CELL;
+                                let gx = (x.max(0.0) as usize).min(gw - 2);
+                                let fx = x - gx as f64;
+                                let k = gy * gw + gx;
+                                let p = (map[k] * (1.0 - fx) + map[k + 1] * fx) * (1.0 - fy)
+                                    + (map[k + gw] * (1.0 - fx) + map[k + gw + 1] * fx) * fy;
+                                let px = ((p.x + 0.5) / s - 0.5) / step;
+                                let py = ((p.y + 0.5) / s - 0.5 - dy) / step;
+                                *o = cubic(src, w, h, px as f32, py as f32).unwrap_or(black);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        out
+    }
+}
+
+/// Catmull-Rom sample; `None` outside the picture.
+fn cubic(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Option<u8> {
+    if !(x > -1.0 && y > -1.0 && x < w as f32 && y < h as f32) {
+        return None;
+    }
+    let (fx, fy) = (x.floor(), y.floor());
+    let k = |t: f32| {
+        let (t2, t3) = (t * t, t * t * t);
+        [
+            0.5 * (-t3 + 2.0 * t2 - t),
+            0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+            0.5 * (-3.0 * t3 + 4.0 * t2 + t),
+            0.5 * (t3 - t2),
+        ]
+    };
+    let (kx, ky) = (k(x - fx), k(y - fy));
+    let (ix, iy) = (fx as i32 - 1, fy as i32 - 1);
+    let mut s = 0.0;
+    for (j, wy) in ky.iter().enumerate() {
+        let row = (iy + j as i32).clamp(0, h as i32 - 1) as usize * w;
+        for (i, wx) in kx.iter().enumerate() {
+            s += wy * wx * src[row + (ix + i as i32).clamp(0, w as i32 - 1) as usize] as f32;
+        }
+    }
+    Some((s + 0.5).clamp(0.0, 255.0) as u8)
+}
