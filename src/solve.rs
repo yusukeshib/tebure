@@ -9,7 +9,9 @@ use nalgebra::{Matrix3x2, SMatrix, Vector2};
 
 /// Longer tracks are split: this bounds the matrix band and tracker drift.
 const MAX_SPAN: usize = 90;
-const MIN_TRACK: usize = 8;
+const MIN_TRACK: usize = 6;
+/// Cost ratio above which translation and depth are kept.
+const MIN_GAIN: f64 = 1.3;
 /// lens (ln f, k1, k2) and readout
 const GLOBALS: usize = 4;
 
@@ -50,6 +52,12 @@ pub struct Solution {
     pub tracks: usize,
     pub iterations: usize,
     pub converged: bool,
+    /// Whether camera translation and depth were needed.
+    pub translation: bool,
+    /// Cost without translation over the cost with it.
+    pub gain: f64,
+    /// Focal length from the first and the second half of the clip alone.
+    pub halves: [f64; 2],
     /// Robust cost of every start, with its focal length.
     pub starts: Vec<(f64, f64)>,
 }
@@ -302,11 +310,14 @@ struct Problem<'a> {
     /// Residual scale of the Cauchy loss, px.
     scale: f64,
     translation: bool,
-    lens0: Lens,
+    width: f64,
 }
 
+/// Real lenses lie near the line from equidistant fisheye (0, 0) to pinhole
+/// (1/3, 2/15). Weight of that prior in units of the residual scale: tracks on
+/// blurred or moving things otherwise buy a better fit with an absurd lens.
+const P_LENS: f64 = 5.0;
 /// sqrt-weights of the weak priors, px per unit
-const P_LENS: [f64; GLOBALS] = [0.1, 0.1, 0.1, 0.1];
 const P_DEPTH: f64 = 0.3;
 const P_ROT_ACC: f64 = 50.0;
 const P_POS_ACC: f64 = 3.0;
@@ -316,13 +327,26 @@ impl Problem<'_> {
         (0..self.tracks.len()).filter(|&j| self.keep[j]).collect()
     }
 
-    fn global_prior(&self, s: &State) -> SMatrix<f64, GLOBALS, 1> {
-        SMatrix::from([[
-            (s.lens.f / self.lens0.f).ln() * P_LENS[0],
-            (s.lens.k1 - self.lens0.k1) * P_LENS[1],
-            (s.lens.k2 - self.lens0.k2) * P_LENS[2],
-            (s.readout - 0.5) * P_LENS[3],
-        ]])
+    /// Prior residuals and their derivative by (ln f, k1, k2, readout).
+    fn global_prior(
+        &self,
+        s: &State,
+    ) -> (SMatrix<f64, GLOBALS, 1>, SMatrix<f64, GLOBALS, GLOBALS>) {
+        let w = P_LENS * self.scale;
+        let (a, b) = (w / 0.25, w / 0.1);
+        let e = SMatrix::from([[
+            (s.lens.f / self.width).ln() * 0.1,
+            (s.lens.k1 - 1.0 / 6.0) * a,
+            (s.lens.k2 - 0.4 * s.lens.k1) * b,
+            (s.readout - 0.5) * 0.1,
+        ]]);
+        let mut j = SMatrix::<f64, GLOBALS, GLOBALS>::zeros();
+        j[(0, 0)] = 0.1;
+        j[(1, 1)] = a;
+        j[(2, 1)] = -0.4 * b;
+        j[(2, 2)] = b;
+        j[(3, 3)] = 0.1;
+        (e, j)
     }
 
     fn accel(s: &State, i: usize) -> (V3, V3) {
@@ -347,7 +371,7 @@ impl Problem<'_> {
             let (a, b) = Self::accel(s, i);
             sum += a.norm_squared() + b.norm_squared();
         }
-        0.5 * (sum + self.global_prior(s).norm_squared())
+        0.5 * (sum + self.global_prior(s).0.norm_squared())
     }
 
     /// One damped Gauss-Newton step; also the undamped inverse global block.
@@ -399,11 +423,9 @@ impl Problem<'_> {
                 }
             }
         }
-        let gp = self.global_prior(s);
-        for g in 0..GLOBALS {
-            sys.corner[(g, g)] += P_LENS[g] * P_LENS[g];
-            sys.rhs_g[g] -= P_LENS[g] * gp[g];
-        }
+        let (ge, gj) = self.global_prior(s);
+        sys.corner += gj.transpose() * gj;
+        sys.rhs_g -= gj.transpose() * ge;
         for i in 0..6 * n {
             // gauge: first pose fixed; rotation-only mode fixes every position
             let fixed = i < 6 || (!self.translation && i % 6 >= 3);
@@ -703,7 +725,7 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
             height,
             scale: 3.0 * unit,
             translation: false,
-            lens0: lens,
+            width,
         };
         let mut s = initial(tracks, frames, lens);
         let (_, a, _) = pb.run(&mut s, 40);
@@ -725,21 +747,21 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
             *c = -d;
         }
         let (cost2, b2, _) = pb.run(&mut t, 60);
-        runs.push((cost, s, a + b, lens));
-        runs.push((cost2, t, b2, lens));
+        runs.push((cost, s, a + b));
+        runs.push((cost2, t, b2));
     }
     let summary = runs.iter().map(|r| (r.1.lens.f, r.0)).collect();
     runs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (_, mut s, mut iterations, lens0) = runs.swap_remove(0);
+    let (_, mut s, mut iterations) = runs.swap_remove(0);
     let mut pb = Problem {
         tracks,
         keep: vec![true; tracks.len()],
         height,
         scale: 1.0,
         translation: true,
-        lens0,
+        width,
     };
-    let (mut converged, mut med) = (false, 0.0);
+    let (mut converged, mut med, mut cost) = (false, 0.0, 0.0);
     for _ in 0..4 {
         let e = pb.track_errors(&s);
         med = median(pb.active().iter().map(|&j| e[j]).collect());
@@ -748,13 +770,58 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
         pb.keep = keep;
         pb.scale = (2.0 * med).max(0.1 * unit);
         s.reanchor(tracks);
-        let (_, it, ok) = pb.run(&mut s, 100);
+        let (c, it, ok) = pb.run(&mut s, 100);
+        cost = c;
         iterations += it;
         converged = ok;
         if same && ok {
             break;
         }
     }
+    // Translation and depth absorb lens errors when the camera only rotates, so
+    // they must earn their place.
+    let mut q = s.clone();
+    q.c.fill(V3::zeros());
+    for p in &mut q.pts {
+        p.anchor = V3::zeros();
+        p.lr = 0.0;
+    }
+    pb.translation = false;
+    let (rot_cost, it, ok) = pb.run(&mut q, 100);
+    iterations += it;
+    let gain = rot_cost / cost;
+    if gain < MIN_GAIN {
+        s = q;
+        converged = ok;
+    } else {
+        pb.translation = true;
+    }
+    // The two halves of the clip see different motion and scenery; a lens that
+    // is really observed comes out the same from both.
+    let mid = frames / 2;
+    let halves = std::thread::scope(|sc| {
+        let f = |first: bool| {
+            let (pb, s) = (&pb, &s);
+            move || {
+                let mut h = Problem {
+                    keep: pb.keep.clone(),
+                    ..*pb
+                };
+                for (k, t) in h.keep.iter_mut().zip(tracks) {
+                    *k &= if first {
+                        t[t.len() - 1].frame < mid
+                    } else {
+                        t[0].frame >= mid
+                    };
+                }
+                let mut s = s.clone();
+                h.run(&mut s, 40);
+                s.lens.f
+            }
+        };
+        let (a, b) = (sc.spawn(f(true)), sc.spawn(f(false)));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
     let var = (med / 1.177).powi(2);
     let inv = pb.step(&s, 0.0).map(|(_, i)| i);
     let sigma = std::array::from_fn(|g| inv.map_or(f64::INFINITY, |i| (i[(g, g)] * var).sqrt()));
@@ -772,6 +839,9 @@ pub fn solve(tracks: &[Vec<Obs>], frames: usize, width: f64, height: f64) -> Opt
         tracks: tracks.len(),
         iterations,
         converged,
+        translation: pb.translation,
+        gain,
+        halves,
         starts: summary,
     })
 }

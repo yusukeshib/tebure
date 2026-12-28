@@ -41,7 +41,7 @@ fn main() {
             f64::NAN
         };
         println!(
-            "{name:18} f {:7.1} ({:+.2}% sd {:.2}%) k {:+.3} {:+.3} readout {:+.3} sd {:.3} med {:.3}px kept {}/{} it {} conv {} {:.1}s starts {:?}",
+            "{name:18} f {:7.1} ({:+.2}% sd {:.2}%) k {:+.3} {:+.3} readout {:+.3} sd {:.3} med {:.3}px kept {}/{} it {} conv {} trans {} gain {:.2} halves {:.0?} {:.1}s starts {:?}",
             s.lens.f,
             (s.lens.f / truth - 1.0) * 100.0,
             s.sigma[0] * 100.0,
@@ -54,6 +54,9 @@ fn main() {
             s.tracks,
             s.iterations,
             s.converged,
+            s.translation,
+            s.gain,
+            s.halves,
             t0.elapsed().as_secs_f64(),
             s.starts
                 .iter()
