@@ -43,7 +43,7 @@ fn main() -> Result<(), String> {
         s.converged,
         t0.elapsed().as_secs_f64()
     );
-    let m = Motion {
+    let mut m = Motion {
         width: w,
         height: h,
         fps: info.fps,
@@ -56,7 +56,14 @@ fn main() -> Result<(), String> {
             .collect(),
         position: s.c.iter().map(|&c| c.into()).collect(),
         points: s.points,
+        support: Vec::new(),
     };
+    m.check(&tracks);
+    eprintln!(
+        "zoom supported {:.2} weak frames {:?}",
+        m.supported(),
+        (0..n).filter(|&i| m.support[i] < 0.5).collect::<Vec<_>>()
+    );
     let o = Options {
         stabilize: Stabilize::Smooth(num(5, 0.5)),
         rectilinear: false,

@@ -1,7 +1,7 @@
 //! Virtual camera path and the output-to-source mapping.
 use crate::lens::Lens;
 use crate::so3::{M3, V3, exp, log};
-use crate::solve::{ScenePoint, Segment, pose, segments};
+use crate::solve::{Obs, ScenePoint, Segment, pose, segments};
 use nalgebra::Vector2;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,42 @@ pub struct Motion {
     pub rotation: Vec<[[f64; 3]; 3]>,
     pub position: Vec<[f64; 3]>,
     pub points: Vec<ScenePoint>,
+    /// How far the estimate explains the picture at every frame, 0 to 1.
+    pub support: Vec<f64>,
+}
+
+impl Motion {
+    /// Check the estimate against the tracks themselves, including those the
+    /// solver rejected: a correct motion steadies them. Where something covers
+    /// the picture, following it as if it were the scene shakes them instead.
+    pub fn check(&mut self, tracks: &[Vec<Obs>]) {
+        self.support = vec![1.0; self.rotation.len()];
+        let o = Options {
+            stabilize: Stabilize::Smooth(0.5),
+            rectilinear: false,
+            max_zoom: 1.0,
+            black: true,
+        };
+        let e = Warp::new(self.clone(), &o).shake(tracks);
+        let share: Vec<f64> = (0..e.len())
+            .map(|i| {
+                let near = &e[i.saturating_sub(4)..(i + 5).min(e.len())];
+                let sum = |f: &dyn Fn(&(f64, f64, usize)) -> f64| {
+                    near.iter().filter(|x| x.2 >= 8).map(f).sum::<f64>()
+                };
+                let left = sum(&|x| x.1) / sum(&|x| x.0 + 0.5);
+                // NaN without tracks: no support.
+                ((1.0 - left) / 0.3).clamp(0.0, 1.0)
+            })
+            .map(|x| if x.is_finite() { x } else { 0.0 })
+            .collect();
+        self.support = ease(&share, 0.12 * self.fps);
+    }
+
+    /// Share of the frames whose estimate can be used.
+    pub fn supported(&self) -> f64 {
+        self.support.iter().filter(|&&x| x > 0.5).count() as f64 / self.support.len() as f64
+    }
 }
 
 pub enum Stabilize {
@@ -231,6 +267,7 @@ impl Warp {
     /// Orientation, position, and the position wanted before [`Self::limit_travel`].
     fn virtual_pose(&self, i: usize, strength: f64) -> (M3, V3, V3) {
         let t = self.travel[i];
+        let strength = strength * self.m.support[i];
         match self.target {
             // A shorter smoothing time gives up slow movement first and still
             // removes the fast shake.
@@ -380,6 +417,7 @@ impl Warp {
         // The rest of the way to the wanted position, at average depth only: that
         // steadies the picture without bending it.
         let rest = (cv - cw) * near.average;
+        let readout = self.m.readout * self.m.support[i];
         let h = self.m.height as f64;
         at.iter()
             .map(|q| {
@@ -388,7 +426,7 @@ impl Warp {
                 let mut y = q.y;
                 let mut out = *q;
                 for _ in 0..5 {
-                    let u = i as f64 + self.m.readout * (y / h - 0.5);
+                    let u = i as f64 + readout * (y / h - 0.5);
                     let (r, c) = pose(&self.seg, &self.r, &self.c, u);
                     out = self
                         .m
@@ -448,6 +486,56 @@ impl Warp {
             }
         });
         self.zoom = need.into_iter().fold(1.0, f64::max);
+    }
+
+    /// Median change of velocity of the tracked points at every frame, in the
+    /// source and in the output (px at 1920 wide), and the number of points.
+    pub fn shake(&self, tracks: &[Vec<Obs>]) -> Vec<(f64, f64, usize)> {
+        let mut at = vec![Vec::new(); self.frames()];
+        for (j, t) in tracks.iter().enumerate() {
+            for (k, o) in t.iter().enumerate() {
+                at[o.frame].push((j, k, o.p));
+            }
+        }
+        let k = 1920.0 / self.m.width as f64;
+        let placed = self.each(&|i| {
+            let p: Vec<P2> = at[i].iter().map(|x| x.2).collect();
+            // Invert the output-to-source mapping.
+            let mut q = p.clone();
+            for _ in 0..4 {
+                let m = self.map(i, self.strength[i], self.zoom, &q);
+                for ((q, m), p) in q.iter_mut().zip(m).zip(&p) {
+                    *q += (p - m) / self.zoom;
+                }
+            }
+            q
+        });
+        let mut out: Vec<Vec<P2>> = tracks.iter().map(|t| vec![P2::zeros(); t.len()]).collect();
+        for (at, q) in at.iter().zip(placed) {
+            for (&(j, k, _), q) in at.iter().zip(q) {
+                out[j][k] = q;
+            }
+        }
+        let mut e = vec![(Vec::new(), Vec::new()); self.frames()];
+        for (t, q) in tracks.iter().zip(&out) {
+            for (o, q) in t.windows(3).zip(q.windows(3)) {
+                if o[2].frame == o[0].frame + 2 {
+                    let e = &mut e[o[1].frame];
+                    e.0.push((o[2].p - o[1].p * 2.0 + o[0].p).norm() * k);
+                    e.1.push((q[2] - q[1] * 2.0 + q[0]).norm() * k);
+                }
+            }
+        }
+        let middle = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        e.into_iter()
+            .map(|(a, b)| {
+                let n = a.len();
+                (middle(a), middle(b), n)
+            })
+            .collect()
     }
 
     /// Edge of the output picture in the source, analysis px.
