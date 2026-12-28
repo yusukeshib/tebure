@@ -54,6 +54,13 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 - Analysis takes about eight times the length of the video on an Apple laptop.
 - Interlaced video, non-square pixels, RGB and alpha are refused.
 
+## Release
+
+Set `version` in `Cargo.toml` and merge to `main`. The release workflow builds
+the binaries, publishes to crates.io, creates the tag and GitHub release, and
+updates the Homebrew formula. Version `0.0.0` is never released. Running the
+workflow by hand on an unreleasable version only builds the binaries.
+
 ## License
 
-MIT OR Apache-2.0
+MIT or Apache-2.0, at your option.

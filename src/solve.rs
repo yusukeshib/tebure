@@ -311,8 +311,8 @@ impl System {
                 }
             }
             self.rhs[i] /= cur[w];
-            for g in 0..GLOBALS {
-                self.border[i][g] /= cur[w];
+            for b in &mut self.border[i] {
+                *b /= cur[w];
             }
         }
         for i in 0..n {
