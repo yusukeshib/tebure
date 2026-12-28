@@ -92,12 +92,14 @@ jobs:
           key: ${{ matrix.target }}
       # Every target is built on its own architecture, so the shipped binary is
       # also the tested one.
-      # The tests need it.
+      # The command line tests need it. Homebrew has no binary of it for Intel
+      # Macs and would build it for longer than the time limit.
       - name: Install FFmpeg
+        if: matrix.os != 'macos-15-intel'
         run: |
           if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg
           else sudo apt-get update && sudo apt-get install -y ffmpeg; fi
-      - run: cargo test --locked --release --target ${{ matrix.target }}
+      - run: cargo test --locked --release --target ${{ matrix.target }} ${{ matrix.os == 'macos-15-intel' && '--lib' || '' }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Name the binary and write its checksum
         run: |
