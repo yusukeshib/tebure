@@ -92,6 +92,11 @@ jobs:
           key: ${{ matrix.target }}
       # Every target is built on its own architecture, so the shipped binary is
       # also the tested one.
+      # The tests need it.
+      - name: Install FFmpeg
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg
+          else sudo apt-get update && sudo apt-get install -y ffmpeg; fi
       - run: cargo test --locked --release --target ${{ matrix.target }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Name the binary and write its checksum
