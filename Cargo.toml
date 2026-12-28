@@ -16,3 +16,4 @@ exclude = [".github/", "tests/"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+nalgebra = "0.35.0"
