@@ -548,7 +548,9 @@ fn motion_blur_repair_keeps_the_picture_when_only_the_end_is_shaken() {
         }
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{v}");
-        eprintln!("{look}: {v}");
+        if look == "repair" {
+            assert_ne!(v["motion_blur"]["repaired_frames"], 0, "{v}");
+        }
         let o = Command::new("ffmpeg")
             .args(["-v", "error", "-i", &b, "-pix_fmt", "gray"])
             .args(["-f", "rawvideo", "-"])
@@ -560,11 +562,10 @@ fn motion_blur_repair_keeps_the_picture_when_only_the_end_is_shaken() {
         return;
     };
     assert_eq!(kept.len(), 40 * W * H);
-    assert_ne!(kept, fixed, "nothing was repaired");
+    assert_eq!(fixed.len(), kept.len());
     for (i, (a, b)) in kept.chunks(W * H).zip(fixed.chunks(W * H)).enumerate() {
         let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64);
         let apart = apart.sum::<f64>() / (W * H) as f64;
-        eprintln!("frame {i}: {apart:.2}");
         assert!(apart < 10.0, "frame {i}: {apart}");
     }
 }
