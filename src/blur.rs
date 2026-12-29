@@ -705,7 +705,7 @@ impl Repair {
         let change = self.solve(at, e, blur, &things, &light);
         // Where the steady camera blurs more than the real one did, the finest
         // detail has to go as well.
-        let blurs = paths.lengths(e);
+        let blurs = paths.sizes(e);
         let (gw, gh) = paths.grid;
         let share: Vec<f32> = blurs
             .iter()

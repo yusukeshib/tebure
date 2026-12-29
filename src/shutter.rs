@@ -113,7 +113,8 @@ impl Fourier {
             let k = (z as usize).min(NODES - 2);
             path[k] + (path[k + 1] - path[k]) * (z - k as f64)
         };
-        let length = (at(e / 2.0) - at(-e / 2.0)).norm();
+        let steps = (0..16).map(|k| [k, k + 1].map(|k| at((k as f64 / 16.0 - 0.5) * e)));
+        let length: f64 = steps.map(|[p, q]| (q - p).norm()).sum();
         let n = (length.ceil() as usize).clamp(8, 48);
         let mut out = vec![C::default(); self.band.len()];
         for k in 0..n {
