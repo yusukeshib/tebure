@@ -6,8 +6,8 @@
 //! is added: equal blurs change nothing, and the blur of a pan and of moving
 //! things stays. Neighbouring frames only serve to measure the exposure time and
 //! the movement of things.
+use crate::follow::Follower;
 use crate::gpu::{Batch, Bind, Gpu, Image, Params};
-use crate::track::{Level, follow, pyramid};
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
 use std::collections::HashMap;
@@ -28,6 +28,9 @@ const JUMP: f64 = 1.5;
 const FEW: usize = 13;
 /// Half-size px between the places where movement is measured.
 const STEP: usize = 4;
+/// Scales for following. Things move little against the scenery laid on them;
+/// larger ones would only find the scenery.
+const LEVELS: usize = 4;
 /// The same for laying neighbours on each other.
 const COARSE: usize = 16;
 const ROUNDS: usize = 30;
@@ -414,7 +417,11 @@ pub struct Repair {
     size: (usize, usize),
     colour: Colour,
     known: HashMap<usize, Known>,
+    follower: Follower,
 }
+
+/// Place and forward-backward error of points, for several exposures.
+type Tracks = Vec<Vec<Option<(P2, f32)>>>;
 
 /// Movement of things on a grid of [`STEP`] half-size px.
 struct Things {
@@ -427,7 +434,9 @@ struct Things {
 impl Repair {
     /// `size` is that of the analysed picture.
     pub fn new(gpu: Rc<Gpu>, size: (usize, usize), colour: Colour) -> Self {
+        let half = (size.0.div_ceil(2), size.1.div_ceil(2));
         Repair {
+            follower: Follower::new(&gpu, half, LEVELS),
             gpu,
             size,
             colour,
@@ -541,6 +550,31 @@ impl Repair {
             .collect())
     }
 
+    /// Follows points (half-size px) from the first of [`Self::pictures`] to the
+    /// second.
+    fn follow(
+        &self,
+        at: (usize, usize),
+        e: &[(f64, f64)],
+        points: &[P2],
+    ) -> Result<Tracks, String> {
+        let (hw, hh) = self.half();
+        let none = (self.gpu.upload([1, 1, 1], 4, &[0.0; 4]), [1; 3]);
+        let t = self.gpu.image(hw, hh);
+        let n = points.len();
+        if n == 0 {
+            return Ok(vec![Vec::new(); e.len()]);
+        }
+        let (places, out) = Follower::values(&self.gpu, points, e.len());
+        let mut run = self.gpu.batch();
+        for (k, e) in e.iter().enumerate() {
+            self.pair(&mut run, at, *e, &none, &t);
+            self.follower.run(&mut run, &t, (&places, n), (&out, k * n));
+        }
+        let v = Follower::results(&run.read(&out)?);
+        Ok(v.chunks(n).map(<[_]>::to_vec).collect())
+    }
+
     /// How badly the two frames match for every exposure.
     fn costs(&self, i: usize, j: usize) -> Result<Vec<f64>, String> {
         let (hw, hh) = self.half();
@@ -548,16 +582,18 @@ impl Repair {
         // The camera path leaves errors of about 1 px; follow the scenery.
         let tried = [0, EXPOSURES / 2, EXPOSURES - 1].map(|k| (exposure(k), exposure(k)));
         let mut shift = Vec::new();
-        for [a, b] in self.pictures((i, j), &tried)? {
-            let (a, b) = (levels(&a), levels(&b));
-            let mut f = vec![None; g.0 * g.1];
-            rows(&mut f, g.0, |y, line| {
-                for (x, o) in line.iter_mut().enumerate() {
-                    let p = P2::new(x as f32, y as f32) * COARSE as f32;
-                    let p = P2::new(p.x.min(hw as f32 - 1.0), p.y.min(hh as f32 - 1.0));
-                    *o = follow(&a, &b, p).map(|(q, e)| (q - p, (-(e / 0.7).powi(2)).exp()));
-                }
-            });
+        let points: Vec<P2> = (0..g.0 * g.1)
+            .map(|k| {
+                let p = P2::new((k % g.0) as f32, (k / g.0) as f32) * COARSE as f32;
+                P2::new(p.x.min(hw as f32 - 1.0), p.y.min(hh as f32 - 1.0))
+            })
+            .collect();
+        for f in self.follow((i, j), &tried, &points)? {
+            let f: Vec<_> = f
+                .iter()
+                .zip(&points)
+                .map(|(f, p)| f.map(|(q, e)| (q - p, (-(e / 0.7).powi(2)).exp())))
+                .collect();
             let plane = |v: &(dyn Fn(P2, f32) -> f32 + Sync)| {
                 Plane::new(g.0, g.1, |x, y| {
                     f[y * g.0 + x].map_or(0.0, |(d, w)| v(d, w))
@@ -650,23 +686,25 @@ impl Repair {
                 (gx.hypot(gy) / 20.0).min(1.0)
             });
             let edges = resize(&edges, gw - 1, gh - 1);
-            let (la, lb) = (levels(&a), levels(&b));
             let sign = 2.0 * d as f32 - 1.0;
+            let edge = |k: usize| edges.at((k % gw).min(gw - 2), (k / gw).min(gh - 2));
+            let on: Vec<usize> = (0..gw * gh).filter(|k| edge(*k) > 0.02).collect();
+            let points: Vec<P2> = on
+                .iter()
+                .map(|k| {
+                    P2::new(
+                        ((k % gw * STEP) as f32).min(hw as f32 - 1.0),
+                        ((k / gw * STEP) as f32).min(hh as f32 - 1.0),
+                    )
+                })
+                .collect();
             let mut f = vec![(P2::zeros(), 0.0f32); gw * gh];
-            rows(&mut f, gw, |y, line| {
-                for (x, o) in line.iter_mut().enumerate() {
-                    let edge = edges.at(x.min(gw - 2), y.min(gh - 2));
-                    let p = P2::new(
-                        ((x * STEP) as f32).min(hw as f32 - 1.0),
-                        ((y * STEP) as f32).min(hh as f32 - 1.0),
-                    );
-                    if edge > 0.02
-                        && let Some((q, e)) = follow(&la, &lb, p)
-                    {
-                        *o = ((q - p) * sign, (-(e / 0.7).powi(2)).exp() * edge);
-                    }
+            let tracks = self.follow((i, j), &[(e[1], e[2 * d])], &points)?.remove(0);
+            for ((k, p), q) in on.iter().zip(&points).zip(tracks) {
+                if let Some((q, e)) = q {
+                    f[*k] = ((q - p) * sign, (-(e / 0.7).powi(2)).exp() * edge(*k));
                 }
-            });
+            }
             found.push((middle(&f, gw), a, b, sign));
         }
         let grid = |f: &(dyn Fn(usize) -> f32 + Sync)| Plane::new(gw, gh, |x, y| f(y * gw + x));
@@ -964,12 +1002,6 @@ fn middle(f: &[(P2, f32)], w: usize) -> Vec<(P2, f32)> {
 
 fn shift_image(s: &(Image, [usize; 3])) -> &Image {
     &s.0
-}
-
-/// Things move little against the scenery laid on them; larger scales would
-/// only find the scenery.
-fn levels(p: &Plane) -> Vec<Level> {
-    pyramid(p.w, p.h, p.v.clone(), 4)
 }
 
 /// Exposure of every frame of a shot from the evidence of [`Repair::compare`];

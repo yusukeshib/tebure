@@ -11,6 +11,7 @@ pub struct Gpu {
     sampler: wgpu::Sampler,
     module: wgpu::ShaderModule,
     warp: wgpu::ShaderModule,
+    track: wgpu::ShaderModule,
     kernels: RefCell<HashMap<&'static str, wgpu::ComputePipeline>>,
 }
 
@@ -124,12 +125,14 @@ impl Gpu {
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("blur.wgsl"));
         let warp = device.create_shader_module(wgpu::include_wgsl!("warp.wgsl"));
+        let track = device.create_shader_module(wgpu::include_wgsl!("track.wgsl"));
         Ok(Gpu {
             device,
             queue,
             sampler,
             module,
             warp,
+            track,
             kernels: RefCell::default(),
         })
     }
@@ -171,6 +174,38 @@ impl Gpu {
         Image {
             view: t.create_view(&Default::default()),
         }
+    }
+
+    /// `levels` pictures in one image, each half as large as the one before, and
+    /// each of them alone.
+    pub fn levels(&self, w: usize, h: usize, levels: usize) -> (Image, Vec<Image>) {
+        use wgpu::TextureUsages as U;
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w as u32,
+                height: h as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: U::TEXTURE_BINDING | U::STORAGE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let one = |k| Image {
+            view: t.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: k as u32,
+                mip_level_count: Some(1),
+                ..Default::default()
+            }),
+        };
+        let all = Image {
+            view: t.create_view(&Default::default()),
+        };
+        (all, (0..levels).map(one).collect())
     }
 
     /// An image with `parts` (1 or 4) values at every place; a depth of 0 makes
@@ -226,9 +261,7 @@ impl Gpu {
     /// Whether frames of so many bytes fit.
     pub fn holds(&self, bytes: usize) -> bool {
         let l = self.device.limits();
-        bytes as u64
-            <= l.max_buffer_size
-                .min(l.max_storage_buffer_binding_size as u64)
+        bytes as u64 <= l.max_buffer_size.min(l.max_storage_buffer_binding_size)
     }
 
     /// Memory to read values of a kernel from.
@@ -259,6 +292,11 @@ impl Batch<'_> {
     /// Runs the kernel that resamples a plane.
     pub fn warp(&mut self, params: &[u8], groups: [usize; 2], binds: &[Bind]) {
         self.dispatch("warp", &self.gpu.warp, params, groups, binds);
+    }
+
+    /// Runs a kernel that follows points.
+    pub fn track(&mut self, name: &'static str, params: &[u8], groups: [usize; 2], binds: &[Bind]) {
+        self.dispatch(name, &self.gpu.track, params, groups, binds);
     }
 
     fn dispatch(
@@ -308,7 +346,7 @@ impl Batch<'_> {
             },
         }));
         // Kernels without parameters do not have the first binding.
-        if matches!(name, "copy" | "dual") {
+        if matches!(name, "copy" | "dual" | "base" | "halve" | "slope") {
             entries.remove(0);
         }
         let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
