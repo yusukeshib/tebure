@@ -66,15 +66,17 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
   still during a pan becomes softer. Very long blur is only partly repaired and
   can look painted, and there is no check of the result: compare before you keep
   it. It works at up to 1920 px, and detail finer than that is not restored.
-- `--motion-blur repair` runs on Metal or Vulkan. Linux needs the driver of the
-  graphics processor and the Vulkan loader (`libvulkan.so.1`).
+- The graphics processor (GPU) is used through Metal or Vulkan. Linux needs its
+  driver and the Vulkan loader (`libvulkan.so.1`). `--motion-blur keep` corrects
+  the frames on the GPU when there is one and on the CPU otherwise;
+  `--motion-blur repair` does not run without a GPU.
 - On Apple silicon, 8-bit 4:2:0 H.264 is written by the encoder in the chip: about
   ten times faster than x264, as good, and about 30 % larger. `--encoder software`
   or a `--quality` takes x264. HEVC and all other machines use x265 and x264.
 - Violent shake, such as walking with a long lens at night, is reduced but not
   removed.
-- Analysis takes about three times the length of the video on an M5 Max that is
-  busy with other work.
+- Analysis takes about as long as the video on a fast computer: 23 s for 20 s of
+  4K video (600 frames) on an M1 Max. It takes longer on a slower or busy one.
 - Tried on real footage of one camera (Fujifilm X-Pro3, 8 bit). 10 bit and uneven
   frame times are covered by synthetic tests only; phone and HDR footage are not
   tried yet.
