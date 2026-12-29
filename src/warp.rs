@@ -815,6 +815,22 @@ pub struct Paths {
 impl Paths {
     pub const CELL: f64 = CELL;
 
+    /// Real movement during the frame at a place between the grid's.
+    pub fn during(&self, p: P2) -> [P2; NODES] {
+        let (w, h) = self.grid;
+        let at = |v: f64, n: usize| {
+            let v = (v / CELL).clamp(0.0, n as f64 - 1.0);
+            let k = (v as usize).min(n.saturating_sub(2));
+            (k, (k + 1).min(n - 1), v - k as f64)
+        };
+        let ((l, r, s), (t, b, u)) = (at(p.x, w), at(p.y, h));
+        std::array::from_fn(|k| {
+            let v = |x: usize, y: usize| self.real[k][y * w + x];
+            let row = |y: usize| v(l, y) * (1.0 - s) + v(r, y) * s;
+            row(t) * (1.0 - u) + row(b) * u
+        })
+    }
+
     /// Length of the blur for an exposure given as a share of the frame time.
     pub fn length(&self, exposure: f64) -> f64 {
         spread(exposure, 0.5, &|k, j| self.real[k][j], self.real[0].len())

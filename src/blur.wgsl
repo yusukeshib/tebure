@@ -10,10 +10,9 @@ struct Params {
     n: i32,          // light samples
     r: i32,          // radius
     off: u32,        // place in the results
-    layer: f32,      // place of the exposure in `shift`
+    sigma: f32,      // of a Gaussian; 0 for a third of the radius
     coarse: vec2f,   // size of the coarse map
     cell: f32,       // px between its nodes
-    sigma: f32,      // of a Gaussian; 0 for a third of the radius
 }
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -27,7 +26,6 @@ struct Params {
 @group(0) @binding(8) var o: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(9) var o2: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var<storage, read_write> out: array<f32>;
-@group(0) @binding(11) var shift: texture_3d<f32>;
 
 const CELL = 32.0;
 const NODES = 9.0;
@@ -83,12 +81,11 @@ fn pair(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
     let p = vec2f(q) * 2.0 + 0.5;
-    let f = textureSampleLevel(shift, s, vec3f((p / u.cell + 0.5) / u.coarse, u.layer), 0.0).xy;
     var x = 0.0;
     var y = 0.0;
     for (var k = 0; k < u.n; k++) {
         x += look(a, p + along(path2, p, time(k, u.e2))).x;
-        let m = p + f + along(path, p + f, time(k, u.e));
+        let m = p + along(path, p, time(k, u.e));
         let nb = textureSampleLevel(d, s, (m / CELL + 0.5) / u.nodes, 0.0).xy;
         y += look(b, m + nb).x;
     }
@@ -233,33 +230,6 @@ fn finest(@builtin(global_invocation_id) id: vec3u) {
     if (any(q >= dims())) { return; }
     let trust = things(vec2f(q) * CELL).z;
     textureStore(o, q, vec4f(1.0 - u.gain * trust * (1.0 - load(a, q).x), 0.0, 0.0, 0.0));
-}
-
-// The picture `b` without its blurred copy.
-@compute @workgroup_size(8, 8)
-fn detail(@builtin(global_invocation_id) id: vec3u) {
-    let q = vec2i(id.xy);
-    if (any(q >= dims())) { return; }
-    textureStore(o, q, load(b, q) - gauss(a, q, vec2i(0, 1)));
-}
-
-// Sums over blocks of 16 x 16 px: difference and energy of the two details.
-@compute @workgroup_size(1)
-fn sums(@builtin(global_invocation_id) id: vec3u) {
-    let n = vec2i(textureDimensions(a));
-    var v = vec2f(0.0);
-    for (var y = 0; y < 16; y++) {
-        for (var x = 0; x < 16; x++) {
-            let q = vec2i(id.xy) * 16 + vec2i(x, y);
-            if (all(q >= vec2i(20)) && all(q < n - 20)) {
-                let p = textureLoad(a, q, 0).xy;
-                v += vec2f((p.x - p.y) * (p.x - p.y), dot(p, p));
-            }
-        }
-    }
-    let k = u.off + 2u * (id.y * u32((n.x + 15) / 16) + id.x);
-    out[k] = v.x;
-    out[k + 1u] = v.y;
 }
 
 // Weight of the smoothness: equal steps for the eye at every brightness.

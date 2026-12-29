@@ -1,8 +1,5 @@
 //! Following points on the graphics processor.
 use crate::gpu::{Batch, Bind, Gpu, Image, Values};
-use nalgebra::Vector2;
-
-type P2 = Vector2<f32>;
 
 /// Follows points between two pictures like [`crate::track::follow`].
 pub(crate) struct Follower {
@@ -67,31 +64,14 @@ impl Follower {
         ];
         run.track("follow", &params, [count, 1], &binds);
     }
-
-    /// Places with their weights, and room for `times` results of each.
-    pub fn values(gpu: &Gpu, points: &[P2], times: usize) -> (Values, Values) {
-        let v = gpu.values(4 * points.len());
-        let bytes: Vec<u8> = points
-            .iter()
-            .flat_map(|p| [p.x, p.y, 1.0, 0.0])
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        gpu.fill(&v, &bytes);
-        (v, gpu.values(4 * points.len() * times))
-    }
-
-    /// The results as [`crate::track::follow`] gives them.
-    pub fn results(v: &[f32]) -> Vec<Option<(P2, f32)>> {
-        let v = v.as_chunks().0.iter();
-        v.map(|&[x, y, found, e]| (found > 0.0).then_some((P2::new(x, y), e)))
-            .collect()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::track::{follow, pyramid};
+
+    type P2 = nalgebra::Vector2<f32>;
 
     #[test]
     fn both_processors_follow_alike() {
@@ -124,10 +104,19 @@ mod tests {
             .collect();
         let pair = gpu.upload([w, h, 0], 4, &both);
         let follower = Follower::new(&gpu, (w, h), 4);
-        let (v, out) = Follower::values(&gpu, &points, 1);
+        // Places with their weights.
+        let v = gpu.values(4 * points.len());
+        let places = points.iter().flat_map(|p| [p.x, p.y, 1.0, 0.0]);
+        let places: Vec<u8> = places.flat_map(f32::to_le_bytes).collect();
+        gpu.fill(&v, &places);
+        let out = gpu.values(4 * points.len());
         let mut run = gpu.batch();
         follower.run(&mut run, &pair, (&v, points.len()), (&out, 0));
-        let got = Follower::results(&run.read(&out).unwrap());
+        let got = run.read(&out).unwrap();
+        let got = got.as_chunks().0.iter();
+        let got: Vec<Option<(P2, f32)>> = got
+            .map(|&[x, y, found, e]| (found > 0.0).then_some((P2::new(x, y), e)))
+            .collect();
         let (a, b) = (pyramid(w, h, a, 4), pyramid(w, h, b, 4));
         let want: Vec<_> = points.iter().map(|p| follow(&a, &b, *p)).collect();
         let found = want.iter().flatten().count();

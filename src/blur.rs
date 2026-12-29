@@ -9,6 +9,7 @@
 use crate::draw::{GROUP, ROW};
 use crate::follow::Follower;
 use crate::gpu::{Batch, Bind, Gpu, Image, Params, Stage, Started, Values};
+use crate::shutter;
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
 use std::collections::HashMap;
@@ -17,15 +18,6 @@ use std::sync::Arc;
 
 type P2 = nalgebra::Vector2<f32>;
 
-/// Exposures tried, as shares of the frame time.
-const EXPOSURES: usize = 17;
-fn exposure(k: usize) -> f64 {
-    0.1 + 0.05 * k as f64
-}
-/// Taken when the video does not show the exposure: half of the frame time.
-const USUAL: f64 = 0.5;
-/// Cost of a change of the exposure between two frames.
-const JUMP: f64 = 1.5;
 /// Light samples for measuring.
 const FEW: usize = 13;
 /// Half-size px between the places where movement is measured.
@@ -33,8 +25,6 @@ const STEP: usize = 4;
 /// Scales for following. Things move little against the scenery laid on them;
 /// larger ones would only find the scenery.
 const LEVELS: usize = 4;
-/// The same for laying neighbours on each other.
-const COARSE: usize = 16;
 const ROUNDS: usize = 30;
 const SMOOTH: f32 = 0.004;
 /// Below the first length (px) of wrong blur a frame stays as it is, above the
@@ -314,9 +304,6 @@ pub struct Repair {
     follower: Follower,
 }
 
-/// Place and forward-backward error of points, for several exposures.
-type Tracks = Vec<Vec<Option<(P2, f32)>>>;
-
 /// Things on their way to be followed.
 struct Look {
     started: Started,
@@ -427,14 +414,7 @@ impl Repair {
 
     /// Lays the neighbour `j` on frame `i`, each with the blur of the other.
     #[allow(clippy::too_many_arguments)]
-    fn pair(
-        &self,
-        run: &mut Batch,
-        (i, j): (usize, usize),
-        (e, e2): (f64, f64),
-        shift: &(Image, [usize; 3]),
-        out: &Image,
-    ) {
+    fn pair(&self, run: &mut Batch, (i, j): (usize, usize), (e, e2): (f64, f64), out: &Image) {
         let (a, b) = (&self.known[&i], &self.known[&j]);
         let (hw, hh) = self.half();
         let p = Params {
@@ -442,12 +422,6 @@ impl Repair {
             e: e as f32,
             e2: e2 as f32,
             n: FEW as i32,
-            layer: (((e - exposure(0)) / (exposure(EXPOSURES - 1) - exposure(0))) as f32
-                * (shift.1[2] - 1) as f32
-                + 0.5)
-                / shift.1[2] as f32,
-            coarse: [shift.1[0] as f32, shift.1[1] as f32],
-            cell: 2.0 * COARSE as f32,
             ..self.params(a)
         };
         let near = a.near[(j > i) as usize].as_ref().unwrap();
@@ -463,100 +437,11 @@ impl Repair {
                 Bind::Image(6, &a.real),
                 Bind::Image(7, &b.real),
                 Bind::Image(8, out),
-                Bind::Image(11, shift_image(shift)),
             ],
         );
     }
 
-    /// Follows points (half-size px) from the first picture of
-    /// [`Self::pair`] to the second.
-    fn follow(
-        &self,
-        at: (usize, usize),
-        e: &[(f64, f64)],
-        points: &[P2],
-    ) -> Result<Tracks, String> {
-        let (hw, hh) = self.half();
-        let none = (self.gpu.upload([1, 1, 1], 4, &[0.0; 4]), [1; 3]);
-        let t = self.gpu.image(hw, hh);
-        let n = points.len();
-        if n == 0 {
-            return Ok(vec![Vec::new(); e.len()]);
-        }
-        let (places, out) = Follower::values(&self.gpu, points, e.len());
-        let mut run = self.gpu.batch();
-        for (k, e) in e.iter().enumerate() {
-            self.pair(&mut run, at, *e, &none, &t);
-            self.follower.run(&mut run, &t, (&places, n), (&out, k * n));
-        }
-        let v = Follower::results(&run.read(&out)?);
-        Ok(v.chunks(n).map(<[_]>::to_vec).collect())
-    }
-
-    /// How badly the two frames match for every exposure.
-    fn costs(&self, i: usize, j: usize) -> Result<Vec<f64>, String> {
-        let (hw, hh) = self.half();
-        let g = (hw.div_ceil(COARSE) + 1, hh.div_ceil(COARSE) + 1);
-        // The camera path leaves errors of about 1 px; follow the scenery.
-        let tried = [0, EXPOSURES / 2, EXPOSURES - 1].map(|k| (exposure(k), exposure(k)));
-        let mut shift = Vec::new();
-        let points: Vec<P2> = (0..g.0 * g.1)
-            .map(|k| {
-                let p = P2::new((k % g.0) as f32, (k / g.0) as f32) * COARSE as f32;
-                P2::new(p.x.min(hw as f32 - 1.0), p.y.min(hh as f32 - 1.0))
-            })
-            .collect();
-        for f in self.follow((i, j), &tried, &points)? {
-            let f: Vec<_> = f
-                .iter()
-                .zip(&points)
-                .map(|(f, p)| f.map(|(q, e)| (q - p, (-(e / 0.7).powi(2)).exp())))
-                .collect();
-            let plane = |v: &(dyn Fn(P2, f32) -> f32 + Sync)| {
-                Plane::new(g.0, g.1, |x, y| {
-                    f[y * g.0 + x].map_or(0.0, |(d, w)| v(d, w))
-                })
-                .gauss(20.0 / COARSE as f32)
-            };
-            let (x, y) = (plane(&|d, w| d.x * w), plane(&|d, w| d.y * w));
-            let w = plane(&|_, w| w);
-            for k in 0..w.v.len() {
-                let s = 2.0 / (w.v[k] + 1e-3);
-                shift.extend([x.v[k] * s, y.v[k] * s, 0.0, 0.0]);
-            }
-        }
-        let size = [g.0, g.1, tried.len()];
-        let shift = (self.gpu.upload(size, 4, &shift), size);
-        let blocks = (hw.div_ceil(16), hh.div_ceil(16));
-        let each = 2 * blocks.0 * blocks.1;
-        let out = self.gpu.values(each * EXPOSURES);
-        let [a, b, c] = [0; 3].map(|_| self.gpu.image(hw, hh));
-        let mut run = self.gpu.batch();
-        for k in 0..EXPOSURES {
-            self.pair(&mut run, (i, j), (exposure(k), exposure(k)), &shift, &a);
-            let p = Params {
-                r: 24,
-                off: (each * k) as u32,
-                ..Default::default()
-            };
-            let n = [hw.div_ceil(8), hh.div_ceil(8)];
-            run.run("blur_x", &p, n, &[Bind::Image(2, &a), Bind::Image(8, &b)]);
-            let binds = [Bind::Image(2, &b), Bind::Image(3, &a), Bind::Image(8, &c)];
-            run.run("detail", &p, n, &binds);
-            let binds = [Bind::Image(2, &c), Bind::Values(10, &out)];
-            run.run("sums", &p, [blocks.0, blocks.1], &binds);
-        }
-        let v = run.read(&out)?;
-        Ok(v.chunks(each)
-            .map(|v| {
-                let s = |k: usize| v[k..].iter().step_by(2).map(|x| *x as f64).sum::<f64>();
-                s(0) / (s(1) + 1e-9)
-            })
-            .collect())
-    }
-
-    /// Evidence for each exposure from frame `at` and the one before it. Only
-    /// frames with different blur tell the exposure.
+    /// Evidence for each exposure from frame `at` and the one before it.
     pub fn compare(
         &mut self,
         at: usize,
@@ -565,15 +450,23 @@ impl Repair {
     ) -> Result<Option<Vec<f64>>, String> {
         self.know(at - 1, frames[0], colour)?;
         self.know(at, frames[1], colour)?;
-        let [a, b] = [at - 1, at].map(|j| self.known[&j].paths.length(1.0));
-        let weight = ((a - b).abs() / 10.0).min(1.0);
-        if weight < 0.2 {
-            return Ok(None);
-        }
-        let mut c = self.costs(at - 1, at)?;
-        let least = c.iter().copied().fold(f64::INFINITY, f64::min).max(1e-9);
-        c.iter_mut().for_each(|c| *c = weight * (*c / least - 1.0));
-        Ok(Some(c))
+        let (hw, hh) = self.half();
+        let laid = self.gpu.image(hw, hh);
+        let out = self.gpu.values(2 * hw * hh);
+        let mut run = self.gpu.batch();
+        self.pair(&mut run, (at - 1, at), (0.0, 0.0), &laid);
+        let binds = [Bind::Image(2, &laid), Bind::Values(10, &out)];
+        run.run("dump", &Params::default(), groups(hw, hh), &binds);
+        let v = run.read(&out)?;
+        let light = |v: f32| (v / 255.0).max(0.0).powf(2.2);
+        let mut pair = vec![[0.0; 2]; hw * hh];
+        rows(&mut pair, hw, |y, line| {
+            for (o, v) in line.iter_mut().zip(v[2 * y * hw..].as_chunks().0) {
+                *o = <[f32; 2]>::map(*v, light);
+            }
+        });
+        let paths = [at - 1, at].map(|j| &*self.known[&j].paths);
+        Ok(shutter::evidence(&pair, (hw, hh), paths, 2.0))
     }
 
     /// Starts to follow things from frame `i` to the frames around.
@@ -584,7 +477,6 @@ impl Repair {
         use Bind::Image as I;
         let image = || gpu.image(hw, hh);
         let [t, soft] = [0; 2].map(|_| image());
-        let none = (gpu.upload([1, 1, 1], 4, &[0.0; 4]), [1; 3]);
         let sides: Vec<usize> = (0..2)
             .filter(|d| self.known[&i].near[*d].is_some())
             .collect();
@@ -596,7 +488,7 @@ impl Repair {
         for (k, d) in sides.iter().enumerate() {
             let pair = image();
             let e = (e[1], e[2 * d]);
-            self.pair(&mut run, (i, i + 2 * d - 1), e, &none, &pair);
+            self.pair(&mut run, (i, i + 2 * d - 1), e, &pair);
             let p = Params {
                 r: 5,
                 sigma: 1.5,
@@ -973,52 +865,6 @@ fn middle(f: &[(P2, f32)], w: usize) -> Vec<(P2, f32)> {
     out
 }
 
-fn shift_image(s: &(Image, [usize; 3])) -> &Image {
-    &s.0
-}
-
-/// Exposure of every frame of a shot from the evidence of [`Repair::compare`];
-/// the shutter rarely changes.
-pub fn sequence(evidence: &[Option<Vec<f64>>]) -> Vec<f64> {
-    let n = evidence.len();
-    // The evidence at `i` is about the frames `i - 1` and `i`.
-    let cost = |i: usize, k: usize| -> f64 {
-        let of = |i: usize| match evidence.get(i) {
-            Some(Some(c)) => c[k],
-            _ => 0.0,
-        };
-        of(i) + of(i + 1) + 1e-6 * (exposure(k) - USUAL).abs()
-    };
-    let mut total: Vec<f64> = (0..EXPOSURES).map(|k| cost(0, k)).collect();
-    let mut from = Vec::new();
-    let least = |v: &[f64]| (0..v.len()).min_by(|a, b| v[*a].total_cmp(&v[*b])).unwrap();
-    for i in 1..n {
-        let best = least(&total);
-        let back: Vec<usize> = (0..EXPOSURES)
-            .map(|k| {
-                if total[k] <= total[best] + JUMP {
-                    k
-                } else {
-                    best
-                }
-            })
-            .collect();
-        total = (0..EXPOSURES)
-            .map(|k| total[k].min(total[best] + JUMP) + cost(i, k))
-            .collect();
-        from.push(back);
-    }
-    let mut k = least(&total);
-    let mut out = vec![exposure(k)];
-    for back in from.iter().rev() {
-        k = back[k];
-        out.push(exposure(k));
-    }
-    out.reverse();
-    out.truncate(n);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1038,27 +884,6 @@ mod tests {
             audio: 0,
             dolby_vision: false,
         }
-    }
-
-    #[test]
-    fn exposure_follows_the_evidence_and_rarely_changes() {
-        let for_ = |best: usize| {
-            Some(
-                (0..EXPOSURES)
-                    .map(|k| 0.3 * k.abs_diff(best) as f64)
-                    .collect(),
-            )
-        };
-        let mut e = vec![for_(10); 40];
-        e[7] = None;
-        // One wrong frame does not change the shutter, many do.
-        e[12] = for_(8);
-        e[20..].fill(for_(4));
-        let s = sequence(&e);
-        assert_eq!(s.len(), 40);
-        assert!(s[..19].iter().all(|x| (x - exposure(10)).abs() < 1e-9));
-        assert!(s[21..].iter().all(|x| (x - exposure(4)).abs() < 1e-9));
-        assert!((sequence(&[None, None])[0] - USUAL).abs() < 1e-9);
     }
 
     #[test]

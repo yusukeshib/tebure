@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
-use tebure::blur::{Colour, Frame, Repair, sequence};
+use tebure::blur::{Colour, Frame, Repair};
 use tebure::draw::{Painter, Picture};
 use tebure::gpu::Gpu;
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
+use tebure::shutter::sequence;
 use tebure::video::{Codec, Format, Info, Reader, Sink, Span, Writer, probe};
 use tebure::warp::{Options, Stabilize, Warp};
 

@@ -5,6 +5,7 @@ mod follow;
 pub mod gpu;
 pub mod lens;
 pub mod motion;
+pub mod shutter;
 pub mod so3;
 pub mod solve;
 pub mod track;

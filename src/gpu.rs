@@ -28,10 +28,9 @@ pub struct Params {
     pub n: i32,
     pub r: i32,
     pub off: u32,
-    pub layer: f32,
+    pub sigma: f32,
     pub coarse: [f32; 2],
     pub cell: f32,
-    pub sigma: f32,
 }
 
 impl Params {
@@ -48,11 +47,11 @@ impl Params {
             self.n as u32,
             self.r as u32,
             self.off,
-            self.layer.to_bits(),
+            self.sigma.to_bits(),
             self.coarse[0].to_bits(),
             self.coarse[1].to_bits(),
             self.cell.to_bits(),
-            self.sigma.to_bits(),
+            0,
         ]
         .iter()
         .flat_map(|x| x.to_le_bytes())
