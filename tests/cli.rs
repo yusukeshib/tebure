@@ -293,6 +293,37 @@ fn correct_steadies_the_picture_and_keeps_everything_else() {
 }
 
 #[test]
+fn the_encoder_can_be_chosen() {
+    let d = Dir::new("encoder");
+    let (a, m) = (d.at("in.mp4"), d.at("m.json"));
+    encode(&a, &shaky(30, |_| 0.0), &H264);
+    assert!(tebure(&["analyze", &a, "--output", &m]).status.success());
+    let chosen = |extra: &[&str]| {
+        let b = d.at("out.mp4");
+        let base = ["render", &a, "--motion", &m, "--output", &b, "--overwrite"];
+        let out = tebure(&[&base, extra].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            probe(&b, "stream=nb_frames")["streams"][0]["nb_frames"],
+            "30"
+        );
+        json(&out)["encoder"].as_str().unwrap().to_string()
+    };
+    // A machine without the encoder in the chip falls back.
+    let auto = chosen(&[]);
+    assert!(
+        ["h264_videotoolbox", "libx264"].contains(&auto.as_str()),
+        "{auto}"
+    );
+    assert_eq!(chosen(&["--encoder", "software"]), "libx264");
+    assert_eq!(chosen(&["--quality", "20"]), "libx264");
+}
+
+#[test]
 fn motion_file_drives_render_and_preview() {
     let d = Dir::new("motion");
     let (a, m) = (d.at("in.mp4"), d.at("m.json"));
@@ -469,7 +500,9 @@ fn motion_blur_repair_sharpens_shaken_frames_only_when_asked() {
     assert!(tebure(&["analyze", &a, "--output", &m]).status.success());
     let render = |out: &str, more: &[&str]| {
         let base = ["render", &a, "--motion", &m, "--stabilize", "lock"];
-        tebure(&[&base[..], &["--output", out], more].concat())
+        // The encoder of the chip does not repeat itself bit by bit.
+        let to = ["--encoder", "software", "--output", out];
+        tebure(&[&base[..], &to, more].concat())
     };
     let (plain, kept, fixed) = (d.at("plain.mp4"), d.at("kept.mp4"), d.at("fixed.mp4"));
     assert!(render(&plain, &[]).status.success());

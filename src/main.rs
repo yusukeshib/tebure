@@ -12,7 +12,7 @@ use tebure::draw::{Painter, Picture};
 use tebure::gpu::Gpu;
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
 use tebure::shutter::sequence;
-use tebure::video::{Codec, Format, Info, Reader, Sink, Span, Writer, probe};
+use tebure::video::{Codec, Format, Info, Rate, Reader, Sink, Span, Writer, probe};
 use tebure::warp::{Options, Stabilize, Warp};
 
 /// Video stabilization and lens correction without a camera profile.
@@ -278,12 +278,23 @@ struct Blur {
     motion_blur: BlurLook,
 }
 
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Encoder {
+    Auto,
+    Software,
+}
+
 #[derive(Args)]
 struct Encode {
     /// Video codec; prores needs .mov or .mkv
     #[arg(long, value_enum, default_value = "h264")]
     codec: Codec,
-    /// CRF, lower is better [default: 16 for h264, 18 for hevc]
+    /// What encodes h264: auto takes the encoder of Apple silicon, about ten
+    /// times faster for files about 30 % larger; software takes x264
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: Encoder,
+    /// CRF of the software encoder, which this selects; lower is better
+    /// [default: 16 for h264, 18 for hevc]
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=51))]
     quality: Option<u32>,
     /// Sound of the output
@@ -797,10 +808,10 @@ fn sink<'a>(input: &'a Path, info: &'a Info, e: &Encode, span: Span) -> Sink<'a>
         size: canvas,
         scale: e.size.filter(|s| *s != canvas),
         codec: e.codec,
-        quality: match e.codec {
-            Codec::H264 => Some(e.quality.unwrap_or(16)),
-            Codec::Hevc => Some(e.quality.unwrap_or(18)),
-            Codec::Prores => None,
+        rate: match e.codec {
+            Codec::H264 => Rate::Crf(e.quality.unwrap_or(16)),
+            Codec::Hevc => Rate::Crf(e.quality.unwrap_or(18)),
+            Codec::Prores => Rate::Fixed,
         },
         audio: e.audio == Audio::Copy,
         source: input,
@@ -905,10 +916,11 @@ fn render(
     look: &Look,
     blur: &Blur,
     gpu: Option<Rc<Gpu>>,
-    e: &Encode,
+    (e, rate): (&Encode, Rate),
     out: &Out,
 ) -> Res<Value> {
-    let sink = sink(input, info, e, m.span);
+    let mut sink = sink(input, info, e, m.span);
+    sink.rate = rate;
     let plan = plan(m, info, look, sink.size)?;
     let file = Pending::new(&out.output);
     let size = (info.width, info.height);
@@ -1022,6 +1034,7 @@ fn render(
         "width": ow,
         "height": oh,
         "codec": e.codec,
+        "encoder": sink.encoder(),
         "pixel_format": sink.stored(),
         "audio_tracks": if sink.audio { info.audio } else { 0 },
         "correction": plan.summary(),
@@ -1087,16 +1100,25 @@ fn correct(
     check_paths(&[input], &outs, out.overwrite);
     let gpu = check_blur(blur, look);
     let info = read_info(input)?;
-    trial(input, &info, e, out)?;
+    let rate = trial(input, &info, e, out)?;
     let m = run_analysis(input, &info, part, hints)?;
-    render(input, &info, &m, look, blur, gpu, e, out)
+    render(input, &info, &m, look, blur, gpu, (e, rate), out)
 }
 
-fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<()> {
+/// Finds out before the long work whether and how the output can be written.
+fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<Rate> {
     let file = Pending::new(&out.output);
-    sink(input, info, e, Span::default())
-        .check(&file.temp)
-        .map_err(Fail::Output)
+    let mut sink = sink(input, info, e, Span::default());
+    let software = sink.rate;
+    if e.encoder == Encoder::Auto && e.quality.is_none() && sink.suits_hardware() {
+        sink.rate = Rate::Hardware;
+        if sink.check(&file.temp).is_ok() {
+            return Ok(sink.rate);
+        }
+        sink.rate = software;
+    }
+    sink.check(&file.temp).map_err(Fail::Output)?;
+    Ok(software)
 }
 
 fn only_analyze(input: &Path, part: &Part, hints: &HintArgs, out: &Out) -> Res<Value> {
@@ -1130,8 +1152,8 @@ fn only_render(
     let info = read_info(input)?;
     let gpu = check_blur(blur, look);
     let m = read_motion(motion, input, &info)?;
-    trial(input, &info, e, out)?;
-    render(input, &info, &m, look, blur, gpu, e, out)
+    let rate = trial(input, &info, e, out)?;
+    render(input, &info, &m, look, blur, gpu, (e, rate), out)
 }
 
 /// Frames in the sheet of a .png preview.
@@ -1195,7 +1217,7 @@ fn preview(
         size: (wide, h),
         scale: None,
         codec: Codec::H264,
-        quality: Some(18),
+        rate: Rate::Crf(18),
         audio: true,
         source: input,
         span: Span {

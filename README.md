@@ -41,7 +41,7 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 | `--motion-blur keep\|repair` | leave the blur of the shake in the frames, or repair it (needs a GPU) |
 | `--smoothness`, `--lock-at` | smoothing time, or the moment to hold |
 | `--max-crop`, `--border crop\|black`, `--zoom fixed\|dynamic` | how much picture to give up |
-| `--start`, `--duration`, `--size`, `--codec`, `--quality`, `--audio` | part and format of the output |
+| `--start`, `--duration`, `--size`, `--codec`, `--encoder`, `--quality`, `--audio` | part and format of the output |
 | `--focal-px`, `--readout-ms`, `--ignore-region` | tell what you know instead of estimating it |
 
 ## For agents
@@ -68,6 +68,9 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
   it. It works at up to 1920 px, and detail finer than that is not restored.
 - `--motion-blur repair` runs on Metal or Vulkan. Linux needs the driver of the
   graphics processor and the Vulkan loader (`libvulkan.so.1`).
+- On Apple silicon, 8-bit 4:2:0 H.264 is written by the encoder in the chip: about
+  ten times faster than x264, as good, and about 30 % larger. `--encoder software`
+  or a `--quality` takes x264. HEVC and all other machines use x265 and x264.
 - Violent shake, such as walking with a long lens at night, is reduced but not
   removed.
 - Analysis takes about three times the length of the video on an M5 Max that is

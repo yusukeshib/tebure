@@ -394,6 +394,19 @@ pub enum Codec {
     Prores,
 }
 
+/// What encodes, and how well.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rate {
+    /// The encoder in the chip, for H.264 on Apple silicon.
+    Hardware,
+    Crf(u32),
+    /// The codec has no choice.
+    Fixed,
+}
+
+/// Quality of the hardware encoder, at which it is as good as x264 at CRF 16.
+const HARDWARE: &str = "80";
+
 /// How to write a video.
 pub struct Sink<'a> {
     pub info: &'a Info,
@@ -403,8 +416,7 @@ pub struct Sink<'a> {
     /// Resize to this on writing.
     pub scale: Option<(usize, usize)>,
     pub codec: Codec,
-    /// CRF; not for ProRes.
-    pub quality: Option<u32>,
+    pub rate: Rate,
     /// Copy the sound of this file and span.
     pub audio: bool,
     pub source: &'a Path,
@@ -427,6 +439,25 @@ impl Sink<'_> {
             Codec::Prores => "yuv422p10le".into(),
             _ => self.format.name.clone(),
         }
+    }
+
+    /// The encoder of ffmpeg.
+    pub fn encoder(&self) -> &'static str {
+        match (self.codec, self.rate) {
+            (Codec::H264, Rate::Hardware) => "h264_videotoolbox",
+            (Codec::H264, _) => "libx264",
+            (Codec::Hevc, _) => "libx265",
+            (Codec::Prores, _) => "prores_ks",
+        }
+    }
+
+    /// Whether the encoder in the chip can be tried: elsewhere it has no
+    /// constant quality, and it stores only 8 bits and half the colour.
+    pub fn suits_hardware(&self) -> bool {
+        let f = self.format;
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && self.codec == Codec::H264
+            && (f.bits, f.sx, f.sy) == (8, 1, 1)
     }
 
     /// Write one black frame, to find unsupported combinations before the long
@@ -525,9 +556,17 @@ impl Sink<'_> {
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         match self.codec {
-            Codec::H264 => c.args(["-c:v", "libx264", "-preset", "medium"]),
+            Codec::H264 if self.rate == Rate::Hardware => c.args([
+                "-c:v",
+                self.encoder(),
+                "-q:v",
+                HARDWARE,
+                "-profile:v",
+                "high",
+            ]),
+            Codec::H264 => c.args(["-c:v", self.encoder(), "-preset", "medium"]),
             Codec::Hevc => {
-                c.args(["-c:v", "libx265", "-preset", "medium"]);
+                c.args(["-c:v", self.encoder(), "-preset", "medium"]);
                 c.args(["-x265-params", "log-level=error"]);
                 if ext != "mkv" {
                     c.args(["-tag:v", "hvc1"]);
@@ -542,7 +581,7 @@ impl Sink<'_> {
                 };
                 c.args([
                     "-c:v",
-                    "prores_ks",
+                    self.encoder(),
                     "-profile:v",
                     profile,
                     "-vendor",
@@ -550,7 +589,7 @@ impl Sink<'_> {
                 ])
             }
         };
-        if let Some(q) = self.quality {
+        if let Rate::Crf(q) = self.rate {
             c.args(["-crf", &q.to_string()]);
         }
         c.args(["-pix_fmt", &self.stored()]);
