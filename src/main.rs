@@ -2,12 +2,17 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use tebure::blur::{Colour, Repair, sequence};
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use tebure::blur::{Colour, Frame, Repair};
+use tebure::draw::{Painter, Picture};
 use tebure::gpu::Gpu;
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
-use tebure::video::{Codec, Format, Info, Reader, Sink, Span, Writer, probe};
+use tebure::shutter::sequence;
+use tebure::video::{Codec, Format, Info, Rate, Reader, Sink, Span, Writer, probe};
 use tebure::warp::{Options, Stabilize, Warp};
 
 /// Video stabilization and lens correction without a camera profile.
@@ -273,12 +278,23 @@ struct Blur {
     motion_blur: BlurLook,
 }
 
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Encoder {
+    Auto,
+    Software,
+}
+
 #[derive(Args)]
 struct Encode {
     /// Video codec; prores needs .mov or .mkv
     #[arg(long, value_enum, default_value = "h264")]
     codec: Codec,
-    /// CRF, lower is better [default: 16 for h264, 18 for hevc]
+    /// What encodes h264: auto takes the encoder of Apple silicon, about ten
+    /// times faster for files about 30 % larger; software takes x264
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: Encoder,
+    /// CRF of the software encoder, which this selects; lower is better
+    /// [default: 16 for h264, 18 for hevc]
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=51))]
     quality: Option<u32>,
     /// Sound of the output
@@ -500,15 +516,17 @@ fn check_look(l: &Look) {
     }
 }
 
-/// The graphics processor, when it is needed; missing it is known before any work.
-fn check_blur(b: &Blur, l: &Look) -> Option<Gpu> {
-    if b.motion_blur == BlurLook::Keep {
-        return None;
-    }
-    if l.stabilize == Mode::Off {
+/// The graphics processor. Only the repair cannot do without; missing it is
+/// known before any work.
+fn check_blur(b: &Blur, l: &Look) -> Option<Rc<Gpu>> {
+    let repair = b.motion_blur == BlurLook::Repair;
+    if repair && l.stabilize == Mode::Off {
         usage("--motion-blur repair needs --stabilize smooth or lock");
     }
-    Some(Gpu::new().unwrap_or_else(|e| usage(format!("--motion-blur repair: {e}"))))
+    match Gpu::new() {
+        Err(e) if repair => usage(format!("--motion-blur repair: {e}")),
+        g => g.ok().map(Rc::new),
+    }
 }
 
 fn check_encode(e: &Encode, out: &Path) {
@@ -790,10 +808,10 @@ fn sink<'a>(input: &'a Path, info: &'a Info, e: &Encode, span: Span) -> Sink<'a>
         size: canvas,
         scale: e.size.filter(|s| *s != canvas),
         codec: e.codec,
-        quality: match e.codec {
-            Codec::H264 => Some(e.quality.unwrap_or(16)),
-            Codec::Hevc => Some(e.quality.unwrap_or(18)),
-            Codec::Prores => None,
+        rate: match e.codec {
+            Codec::H264 => Rate::Crf(e.quality.unwrap_or(16)),
+            Codec::Hevc => Rate::Crf(e.quality.unwrap_or(18)),
+            Codec::Prores => Rate::Fixed,
         },
         audio: e.audio == Audio::Copy,
         source: input,
@@ -805,13 +823,50 @@ fn full_range(info: &Info) -> bool {
     info.range.as_deref() == Some("pc") || info.format.name.starts_with("yuvj")
 }
 
+/// Frames waiting between two threads.
+const WAITING: usize = 3;
+
+/// Reads frames, and on wish works out the movement during them, in threads of
+/// their own. They end when the receiver is gone.
+fn ahead<'a>(
+    sc: &'a std::thread::Scope<'a, '_>,
+    mut r: Reader,
+    m: &'a MotionFile,
+    plan: &'a Plan,
+    movement: bool,
+) -> mpsc::Receiver<Result<Frame, String>> {
+    let (send, read) = mpsc::sync_channel(WAITING);
+    sc.spawn(move || {
+        while let Some(f) = r.frame().transpose()
+            && send.send(f).is_ok()
+        {}
+    });
+    let (send, ready) = mpsc::sync_channel(WAITING);
+    sc.spawn(move || {
+        for (i, f) in read.iter().enumerate() {
+            let paths = || {
+                let (warp, k) = plan.at(m, i);
+                Some(Arc::new(warp?.paths(k)))
+            };
+            let f = f.map(|bytes| Frame {
+                bytes,
+                paths: (movement && i < m.times.len()).then(paths).flatten(),
+            });
+            if send.send(f).is_err() {
+                break;
+            }
+        }
+    });
+    ready
+}
+
 /// Exposure of every frame as a share of the frame time.
 fn exposures(
     input: &Path,
     info: &Info,
     m: &MotionFile,
     plan: &Plan,
-    repair: &mut Repair,
+    gpu: Rc<Gpu>,
     colour: &Colour,
 ) -> Res<Vec<f64>> {
     let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref()) else {
@@ -824,27 +879,29 @@ fn exposures(
         "yuv420p"
     };
     let format = Format::holding(name).unwrap();
-    let colour = colour.stored_as(&format, size);
-    let mut r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
+    // Of its own, as these frames are smaller than those to repair.
+    let mut repair = Repair::new(gpu, (q.width, q.height), colour.stored_as(&format, size));
+    let r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
     let say = progress();
     let n = m.times.len();
     let mut evidence = Vec::new();
-    let mut last: Option<Vec<u8>> = None;
-    while let Some(f) = r.frame().map_err(Fail::Input)? {
-        let i = evidence.len();
-        if i == n {
-            break;
+    std::thread::scope(|sc| {
+        let frames = ahead(sc, r, m, plan, true);
+        let mut last: Option<Frame> = None;
+        for f in frames.iter().take(n) {
+            let f = f.map_err(Fail::Input)?;
+            let i = evidence.len();
+            evidence.push(match (&f.paths, &last) {
+                (Some(_), Some(l)) if plan.at(m, i).1 > 0 => {
+                    repair.compare(i, [l, &f]).map_err(Fail::Output)?
+                }
+                _ => None,
+            });
+            last = Some(f);
+            say("measured frames", i + 1, n);
         }
-        let (warp, k) = plan.at(m, i);
-        evidence.push(match (warp, &last) {
-            (Some(w), Some(l)) if k > 0 => repair
-                .compare(w, i, k, [l, &f], &colour)
-                .map_err(Fail::Output)?,
-            _ => None,
-        });
-        last = Some(f);
-        say("measured frames", i + 1, n);
-    }
+        Ok(())
+    })?;
     evidence.resize(n, None);
     Ok(m.shots
         .iter()
@@ -858,68 +915,111 @@ fn render(
     info: &Info,
     m: &MotionFile,
     look: &Look,
-    gpu: Option<Gpu>,
-    e: &Encode,
+    blur: &Blur,
+    gpu: Option<Rc<Gpu>>,
+    (e, rate): (&Encode, Rate),
     out: &Out,
 ) -> Res<Value> {
-    let sink = sink(input, info, e, m.span);
+    let mut sink = sink(input, info, e, m.span);
+    sink.rate = rate;
     let plan = plan(m, info, look, sink.size)?;
     let file = Pending::new(&out.output);
     let size = (info.width, info.height);
     let full = full_range(info);
     let mut exposure = Vec::new();
     let mut repair = None;
+    let mut painter = Painter::new(gpu.clone());
     if let Some(gpu) = gpu
+        && blur.motion_blur == BlurLook::Repair
         && let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref())
     {
         let colour = Colour::of(info, full);
-        let mut r = Repair::new(gpu, (q.width, q.height), colour.clone());
-        exposure = exposures(input, info, m, &plan, &mut r, &colour)?;
-        repair = Some(r);
+        exposure = exposures(input, info, m, &plan, gpu.clone(), &colour)?;
+        repair = Some(Repair::new(gpu, (q.width, q.height), colour));
     }
-    let mut r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
+    let r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
     let mut w = sink.create(&file.temp, &m.times).map_err(Fail::Output)?;
     let say = progress();
     let n = m.times.len();
     let (mut i, mut repaired) = (0, 0);
-    let mut before: Option<Vec<u8>> = None;
-    let mut now = r.frame().map_err(Fail::Input)?;
-    while let Some(mut f) = now {
-        if i == n {
-            return Err(Fail::Input(
-                "the video has more frames than were analyzed".into(),
-            ));
-        }
-        let (warp, k) = plan.at(m, i);
-        let after = r.frame().map_err(Fail::Input)?;
-        let mut kept = None;
-        if let (Some(q), Some(w)) = (&mut repair, warp) {
-            let near = [
-                before.as_deref().filter(|_| k > 0),
-                Some(&f[..]),
-                after.as_deref().filter(|_| k + 1 < w.frames()),
-            ];
-            let e = [i.saturating_sub(1), i, (i + 1).min(n - 1)].map(|j| exposure[j]);
-            if let Some(g) = q.frame(w, i, k, near, e).map_err(Fail::Output)? {
-                kept = Some(std::mem::replace(&mut f, g));
-                repaired += 1;
+    let w = std::thread::scope(|sc| {
+        let frames = ahead(sc, r, m, &plan, repair.is_some());
+        let (send, drawn) = mpsc::sync_channel::<Vec<u8>>(WAITING);
+        let writer = sc.spawn(move || {
+            for f in drawn {
+                w.write(&f)?;
             }
+            Ok(w)
+        });
+        // The frame before, frame `i` and the two after it, as far as there are.
+        let mut near: VecDeque<Frame> = VecDeque::new();
+        loop {
+            let at = (i > 0) as usize;
+            while near.len() < at + 3
+                && let Ok(f) = frames.recv()
+            {
+                near.push_back(f.map_err(Fail::Input)?);
+            }
+            if near.len() == at {
+                break;
+            }
+            if i == n {
+                return Err(Fail::Input(
+                    "the video has more frames than were analyzed".into(),
+                ));
+            }
+            let (warp, k) = plan.at(m, i);
+            let mut better = None;
+            if let Some(q) = &mut repair {
+                // The next frame is measured while this one is worked out.
+                for j in i..(i + 2).min(n) {
+                    let ((Some(w), k), at) = (plan.at(m, j), at + j - i) else {
+                        continue;
+                    };
+                    let frames = [
+                        (k > 0).then(|| near.get(at - 1)).flatten(),
+                        near.get(at),
+                        near.get(at + 1).filter(|_| k + 1 < w.frames()),
+                    ];
+                    let e = [j.saturating_sub(1), j, (j + 1).min(n - 1)].map(|j| exposure[j]);
+                    q.measure(w, j, k, frames, e).map_err(Fail::Output)?;
+                }
+                better = q.frame(i).map_err(Fail::Output)?;
+                repaired += better.is_some() as usize;
+            }
+            let f = &near[at];
+            let picture = match &better {
+                Some(v) => Picture::Ready(v),
+                None => Picture::Bytes(&f.bytes),
+            };
+            match warp {
+                Some(w) => painter
+                    .start(w, k, picture, &info.format, full, size, sink.size)
+                    .map_err(Fail::Output)?,
+                None => painter.pass(cut_out(&f.bytes, &info.format, size, sink.size)),
+            }
+            // One frame stays on the way.
+            if painter.waiting() > 1 && send.send(painter.finish().map_err(Fail::Output)?).is_err()
+            {
+                // The writer has failed and tells why.
+                break;
+            }
+            if i > 0 {
+                near.pop_front();
+            }
+            i += 1;
+            say("rendered frames", i, n);
         }
-        let g = match warp {
-            Some(w) => w.render(k, &f, &info.format, full, size, sink.size),
-            None => cut_out(&f, &info.format, size, sink.size),
-        };
-        w.write(&g).map_err(Fail::Output)?;
-        before = Some(kept.unwrap_or(f));
-        now = after;
-        i += 1;
-        say("rendered frames", i, n);
-    }
-    if i != n {
-        return Err(Fail::Input(format!(
-            "read {i} frames but {n} were analyzed"
-        )));
-    }
+        while painter.waiting() > 0 && send.send(painter.finish().map_err(Fail::Output)?).is_ok() {}
+        drop(send);
+        let w = writer.join().unwrap().map_err(Fail::Output)?;
+        if i != n {
+            return Err(Fail::Input(format!(
+                "read {i} frames but {n} were analyzed"
+            )));
+        }
+        Ok(w)
+    })?;
     w.finish().map_err(Fail::Output)?;
     let (ow, oh) = e.size.unwrap_or(size);
     let mut notes = Vec::new();
@@ -934,6 +1034,7 @@ fn render(
         "width": ow,
         "height": oh,
         "codec": e.codec,
+        "encoder": sink.encoder(),
         "pixel_format": sink.stored(),
         "audio_tracks": if sink.audio { info.audio } else { 0 },
         "correction": plan.summary(),
@@ -999,16 +1100,25 @@ fn correct(
     check_paths(&[input], &outs, out.overwrite);
     let gpu = check_blur(blur, look);
     let info = read_info(input)?;
-    trial(input, &info, e, out)?;
+    let rate = trial(input, &info, e, out)?;
     let m = run_analysis(input, &info, part, hints)?;
-    render(input, &info, &m, look, gpu, e, out)
+    render(input, &info, &m, look, blur, gpu, (e, rate), out)
 }
 
-fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<()> {
+/// Finds out before the long work whether and how the output can be written.
+fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<Rate> {
     let file = Pending::new(&out.output);
-    sink(input, info, e, Span::default())
-        .check(&file.temp)
-        .map_err(Fail::Output)
+    let mut sink = sink(input, info, e, Span::default());
+    let software = sink.rate;
+    if e.encoder == Encoder::Auto && e.quality.is_none() && sink.suits_hardware() {
+        sink.rate = Rate::Hardware;
+        if sink.check(&file.temp).is_ok() {
+            return Ok(sink.rate);
+        }
+        sink.rate = software;
+    }
+    sink.check(&file.temp).map_err(Fail::Output)?;
+    Ok(software)
 }
 
 fn only_analyze(input: &Path, part: &Part, hints: &HintArgs, out: &Out) -> Res<Value> {
@@ -1042,8 +1152,8 @@ fn only_render(
     let info = read_info(input)?;
     let gpu = check_blur(blur, look);
     let m = read_motion(motion, input, &info)?;
-    trial(input, &info, e, out)?;
-    render(input, &info, &m, look, gpu, e, out)
+    let rate = trial(input, &info, e, out)?;
+    render(input, &info, &m, look, blur, gpu, (e, rate), out)
 }
 
 /// Frames in the sheet of a .png preview.
@@ -1107,7 +1217,7 @@ fn preview(
         size: (wide, h),
         scale: None,
         codec: Codec::H264,
-        quality: Some(18),
+        rate: Rate::Crf(18),
         audio: true,
         source: input,
         span: Span {
@@ -1124,6 +1234,7 @@ fn preview(
     .map_err(Fail::Output)?;
     let say = progress();
     let mut done = 0;
+    let mut painter = Painter::new(Gpu::new().ok().map(Rc::new));
     for i in a..b {
         let Some(mut f) = r.frame().map_err(Fail::Input)? else {
             return Err(Fail::Input("the video ended early".into()));
@@ -1131,7 +1242,18 @@ fn preview(
         if picks.get(done) != Some(&i) {
             continue;
         }
-        let g = one_preview(&plan, &m, i, &mut f, f420, full, (w, h), layout);
+        let g = one_preview(
+            &mut painter,
+            &plan,
+            &m,
+            i,
+            &mut f,
+            f420,
+            full,
+            (w, h),
+            layout,
+        )
+        .map_err(Fail::Output)?;
         writer.write(&g).map_err(Fail::Output)?;
         done += 1;
         say("rendered frames", done, count);
@@ -1152,6 +1274,7 @@ fn preview(
 
 #[allow(clippy::too_many_arguments)]
 fn one_preview(
+    painter: &mut Painter,
     plan: &Plan,
     m: &MotionFile,
     i: usize,
@@ -1160,22 +1283,23 @@ fn one_preview(
     full: bool,
     (w, h): (usize, usize),
     layout: Layout,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let (warp, k) = plan.at(m, i);
-    let left = (layout != Layout::Source).then(|| match warp {
-        Some(q) => q.render(k, f, format, full, (w, h), (w, h)),
-        None => f.to_vec(),
-    });
+    let left = match warp {
+        _ if layout == Layout::Source => None,
+        Some(q) => Some(painter.paint(q, k, Picture::Bytes(f), format, full, (w, h), (w, h))?),
+        None => Some(f.to_vec()),
+    };
     if layout == Layout::Stabilized {
-        return left.unwrap();
+        return Ok(left.unwrap());
     }
     if let Some(q) = warp {
         draw(f, w, h, &q.boundary(k), w as f64 / m_width(m, i) as f64);
     }
-    match left {
+    Ok(match left {
         Some(l) => beside(&l, f, w, h),
         None => f.to_vec(),
-    }
+    })
 }
 
 fn m_width(m: &MotionFile, i: usize) -> usize {

@@ -59,6 +59,19 @@ impl Lens {
         }
     }
 
+    /// Image position alone, the same as in [`Lens::project`].
+    pub fn point(&self, ray: &V3) -> Vector2<f64> {
+        let rxy = (ray.x * ray.x + ray.y * ray.y).sqrt();
+        let s = if rxy < 1e-9 * ray.norm() && ray.z > 0.0 {
+            self.f / ray.z
+        } else {
+            let th = rxy.atan2(ray.z);
+            let t2 = th * th;
+            self.f * th * (1.0 + t2 * (self.k1 + t2 * self.k2)) / rxy
+        };
+        Vector2::new(self.cx + ray.x * s, self.cy + ray.y * s)
+    }
+
     /// Unit ray through an image position.
     pub fn unproject(&self, p: &Vector2<f64>) -> V3 {
         let (x, y) = ((p.x - self.cx) / self.f, (p.y - self.cy) / self.f);
@@ -97,7 +110,9 @@ mod tests {
         };
         for (x, y) in [(960.0, 540.0), (0.0, 0.0), (1900.0, 300.0), (961.0, 540.5)] {
             let p = Vector2::new(x, y);
-            assert!((l.project(&(l.unproject(&p) * 3.0)).p - p).norm() < 1e-8);
+            let ray = l.unproject(&p) * 3.0;
+            assert!((l.project(&ray).p - p).norm() < 1e-8);
+            assert!((l.point(&ray) - p).norm() < 1e-8);
         }
     }
 

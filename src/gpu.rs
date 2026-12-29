@@ -10,6 +10,9 @@ pub struct Gpu {
     queue: wgpu::Queue,
     sampler: wgpu::Sampler,
     module: wgpu::ShaderModule,
+    warp: wgpu::ShaderModule,
+    track: wgpu::ShaderModule,
+    colour: wgpu::ShaderModule,
     kernels: RefCell<HashMap<&'static str, wgpu::ComputePipeline>>,
 }
 
@@ -25,7 +28,7 @@ pub struct Params {
     pub n: i32,
     pub r: i32,
     pub off: u32,
-    pub layer: f32,
+    pub sigma: f32,
     pub coarse: [f32; 2],
     pub cell: f32,
 }
@@ -44,7 +47,7 @@ impl Params {
             self.n as u32,
             self.r as u32,
             self.off,
-            self.layer.to_bits(),
+            self.sigma.to_bits(),
             self.coarse[0].to_bits(),
             self.coarse[1].to_bits(),
             self.cell.to_bits(),
@@ -66,6 +69,18 @@ pub struct Values {
     /// Number of values.
     len: usize,
 }
+
+pub struct Stage(wgpu::Buffer);
+
+impl Stage {
+    /// Whether it is for so many values.
+    pub fn holds(&self, len: usize) -> bool {
+        self.0.size() == len as u64 * 4
+    }
+}
+
+/// Commands on their way.
+pub struct Started(Option<wgpu::SubmissionIndex>);
 
 pub enum Bind<'a> {
     Image(u32, &'a Image),
@@ -102,7 +117,17 @@ impl Gpu {
         if info.device_type == wgpu::DeviceType::Cpu {
             return Err(format!("no usable graphics processor, only {}", info.name));
         }
-        let (device, queue) = wait(adapter.request_device(&Default::default()))
+        // Large frames need more than the guaranteed size of a buffer.
+        let most = adapter.limits();
+        let wanted = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_buffer_size: most.max_buffer_size,
+                max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (device, queue) = wait(adapter.request_device(&wanted))
             .map_err(|e| format!("cannot use the graphics processor {}: {e}", info.name))?;
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -110,11 +135,17 @@ impl Gpu {
             ..Default::default()
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("blur.wgsl"));
+        let warp = device.create_shader_module(wgpu::include_wgsl!("warp.wgsl"));
+        let track = device.create_shader_module(wgpu::include_wgsl!("track.wgsl"));
+        let colour = device.create_shader_module(wgpu::include_wgsl!("colour.wgsl"));
         Ok(Gpu {
             device,
             queue,
             sampler,
             module,
+            warp,
+            track,
+            colour,
             kernels: RefCell::default(),
         })
     }
@@ -158,6 +189,38 @@ impl Gpu {
         }
     }
 
+    /// `levels` pictures in one image, each half as large as the one before, and
+    /// each of them alone.
+    pub fn levels(&self, w: usize, h: usize, levels: usize) -> (Image, Vec<Image>) {
+        use wgpu::TextureUsages as U;
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w as u32,
+                height: h as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: U::TEXTURE_BINDING | U::STORAGE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let one = |k| Image {
+            view: t.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: k as u32,
+                mip_level_count: Some(1),
+                ..Default::default()
+            }),
+        };
+        let all = Image {
+            view: t.create_view(&Default::default()),
+        };
+        (all, (0..levels).map(one).collect())
+    }
+
     /// An image with `parts` (1 or 4) values at every place; a depth of 0 makes
     /// it two-dimensional.
     pub fn upload(&self, size: [usize; 3], parts: usize, v: &[f32]) -> Image {
@@ -189,11 +252,64 @@ impl Gpu {
             buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: len as u64 * 4,
-                usage: U::STORAGE | U::COPY_SRC,
+                usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
                 mapped_at_creation: false,
             }),
             len,
         }
+    }
+
+    /// Writes bytes to the start of `v`, which has room for them in whole words.
+    pub fn fill(&self, v: &Values, bytes: &[u8]) {
+        let (words, rest) = bytes.split_at(bytes.len() / 4 * 4);
+        self.queue.write_buffer(&v.buffer, 0, words);
+        if !rest.is_empty() {
+            let mut last = [0; 4];
+            last[..rest.len()].copy_from_slice(rest);
+            self.queue
+                .write_buffer(&v.buffer, words.len() as u64, &last);
+        }
+    }
+
+    /// Whether frames of so many bytes fit.
+    pub fn holds(&self, bytes: usize) -> bool {
+        let l = self.device.limits();
+        bytes as u64 <= l.max_buffer_size.min(l.max_storage_buffer_binding_size)
+    }
+
+    /// Memory to read values of a kernel from.
+    pub fn stage(&self, len: usize) -> Stage {
+        use wgpu::BufferUsages as U;
+        Stage(self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: len as u64 * 4,
+            usage: U::MAP_READ | U::COPY_DST,
+            mapped_at_creation: false,
+        }))
+    }
+
+    /// Waits for the commands and hands over the bytes of the values.
+    pub fn collect<T>(
+        &self,
+        started: Started,
+        stage: &Stage,
+        take: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, String> {
+        let copy = &stage.0;
+        let failed = |e: String| format!("the graphics processor failed: {e}");
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: started.0,
+                timeout: None,
+            })
+            .map_err(|e| failed(e.to_string()))?;
+        let bytes = copy
+            .get_mapped_range(..)
+            .map_err(|e| failed(e.to_string()))?;
+        let out = take(&bytes);
+        drop(bytes);
+        copy.unmap();
+        Ok(out)
     }
 
     pub fn batch(&self) -> Batch<'_> {
@@ -207,6 +323,38 @@ impl Gpu {
 impl Batch<'_> {
     /// Runs a kernel on `groups` workgroups.
     pub fn run(&mut self, name: &'static str, p: &Params, groups: [usize; 2], binds: &[Bind]) {
+        self.dispatch(name, &self.gpu.module, &p.bytes(), groups, binds);
+    }
+
+    /// Runs the kernel that resamples a plane.
+    pub fn warp(&mut self, params: &[u8], groups: [usize; 2], binds: &[Bind]) {
+        self.dispatch("warp", &self.gpu.warp, params, groups, binds);
+    }
+
+    /// Runs a kernel that follows points.
+    pub fn track(&mut self, name: &'static str, params: &[u8], groups: [usize; 2], binds: &[Bind]) {
+        self.dispatch(name, &self.gpu.track, params, groups, binds);
+    }
+
+    /// Runs a kernel on stored frames.
+    pub fn colour(
+        &mut self,
+        name: &'static str,
+        params: &[u8],
+        groups: [usize; 2],
+        binds: &[Bind],
+    ) {
+        self.dispatch(name, &self.gpu.colour, params, groups, binds);
+    }
+
+    fn dispatch(
+        &mut self,
+        name: &'static str,
+        module: &wgpu::ShaderModule,
+        params: &[u8],
+        groups: [usize; 2],
+        binds: &[Bind],
+    ) {
         let g = self.gpu;
         let mut kernels = g.kernels.borrow_mut();
         let kernel = kernels.entry(name).or_insert_with(|| {
@@ -214,7 +362,7 @@ impl Batch<'_> {
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(name),
                     layout: None,
-                    module: &g.module,
+                    module,
                     entry_point: Some(name),
                     compilation_options: Default::default(),
                     cache: None,
@@ -224,7 +372,7 @@ impl Batch<'_> {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
-                contents: &p.bytes(),
+                contents: params,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         let mut entries = vec![wgpu::BindGroupEntry {
@@ -246,7 +394,7 @@ impl Batch<'_> {
             },
         }));
         // Kernels without parameters do not have the first binding.
-        if matches!(name, "copy" | "dual") {
+        if matches!(name, "copy" | "dual" | "base" | "halve" | "slope") {
             entries.remove(0);
         }
         let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -265,33 +413,34 @@ impl Batch<'_> {
     }
 
     /// Runs the commands and returns the values.
-    pub fn read(mut self, v: &Values) -> Result<Vec<f32>, String> {
-        use wgpu::BufferUsages as U;
-        let size = v.len as u64 * 4;
-        let copy = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: U::MAP_READ | U::COPY_DST,
-            mapped_at_creation: false,
-        });
+    pub fn read(self, v: &Values) -> Result<Vec<f32>, String> {
+        let stage = self.gpu.stage(v.len);
+        self.fetch(v, &stage, |bytes| {
+            let words = bytes.as_chunks().0.iter();
+            words.map(|b| f32::from_le_bytes(*b)).collect()
+        })
+    }
+
+    /// Starts the commands; [`Gpu::collect`] gives the bytes of the values.
+    pub fn start(mut self, v: &Values, stage: &Stage) -> Started {
+        let copy = &stage.0;
         self.encoder
-            .copy_buffer_to_buffer(&v.buffer, 0, &copy, 0, size);
-        let device = &self.gpu.device;
-        self.gpu.queue.submit([self.encoder.finish()]);
+            .copy_buffer_to_buffer(&v.buffer, 0, copy, 0, v.len as u64 * 4);
+        let index = self.gpu.queue.submit([self.encoder.finish()]);
         copy.map_async(wgpu::MapMode::Read, .., |_| ());
-        let failed = |e: String| format!("the graphics processor failed: {e}");
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| failed(e.to_string()))?;
-        let bytes = copy
-            .get_mapped_range(..)
-            .map_err(|e| failed(e.to_string()))?;
-        Ok(bytes
-            .as_chunks()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect())
+        Started(index)
+    }
+
+    /// Runs the commands and hands over the bytes of the values.
+    pub fn fetch<T>(
+        self,
+        v: &Values,
+        stage: &Stage,
+        take: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, String> {
+        let gpu = self.gpu;
+        let started = self.start(v, stage);
+        gpu.collect(started, stage, take)
     }
 }
 

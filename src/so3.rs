@@ -8,14 +8,26 @@ pub fn skew(w: &V3) -> M3 {
     w.cross_matrix()
 }
 
-pub fn exp(w: &V3) -> M3 {
+/// Factors of `skew(w)` and its square in [`exp`].
+fn factors(w: &V3) -> (f64, f64) {
     let t2 = w.norm_squared();
-    let (a, b) = if t2 < 1e-8 {
+    if t2 < 1e-8 {
         (1.0 - t2 / 6.0, 0.5 - t2 / 24.0)
     } else {
         let t = t2.sqrt();
         (t.sin() / t, (1.0 - t.cos()) / t2)
-    };
+    }
+}
+
+/// `exp(w) * v`
+pub fn turn(w: &V3, v: &V3) -> V3 {
+    let (a, b) = factors(w);
+    let c = w.cross(v);
+    v + c * a + w.cross(&c) * b
+}
+
+pub fn exp(w: &V3) -> M3 {
+    let (a, b) = factors(w);
     let k = skew(w);
     M3::identity() + k * a + k * k * b
 }

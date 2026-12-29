@@ -168,7 +168,7 @@ pub struct Warp {
 /// Frames over which a scene point fades in and out of the depth estimate.
 const FADE: f64 = 15.0;
 /// Output positions are computed on this grid (analysis px) and interpolated.
-const CELL: f64 = 32.0;
+pub(crate) const CELL: f64 = 32.0;
 /// Largest bend from depth differences, as a share of the picture width.
 const MAX_BEND: f64 = 0.003;
 
@@ -684,6 +684,26 @@ impl Warp {
         self.map(i, self.strength[i], self.zoom[i], &self.border(48))
     }
 
+    /// Place in the source of a grid of output px, [`CELL`] apart, and its size.
+    pub(crate) fn mesh(&self, i: usize) -> (Vec<P2>, (usize, usize)) {
+        let (gw, gh) = (
+            (self.m.width as f64 / CELL).ceil() as usize + 1,
+            (self.m.height as f64 / CELL).ceil() as usize + 1,
+        );
+        let grid: Vec<P2> = (0..gw * gh)
+            .map(|k| P2::new((k % gw) as f64, (k / gw) as f64) * CELL)
+            .collect();
+        let t = std::thread::available_parallelism().map_or(4, |x| x.get());
+        let map = std::thread::scope(|sc| {
+            let hs: Vec<_> = grid
+                .chunks(grid.len().div_ceil(t))
+                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom[i], c)))
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        (map, (gw, gh))
+    }
+
     /// Resample a source frame of any size; the output is `canvas`, centred in
     /// the source frame.
     pub fn render(
@@ -711,21 +731,8 @@ impl Warp {
         (w, h): (usize, usize),
         canvas: (usize, usize),
     ) -> Vec<u8> {
-        let (gw, gh) = (
-            (self.m.width as f64 / CELL).ceil() as usize + 1,
-            (self.m.height as f64 / CELL).ceil() as usize + 1,
-        );
-        let grid: Vec<P2> = (0..gw * gh)
-            .map(|k| P2::new((k % gw) as f64, (k / gw) as f64) * CELL)
-            .collect();
+        let (map, (gw, gh)) = self.mesh(i);
         let t = std::thread::available_parallelism().map_or(4, |x| x.get());
-        let map: Vec<P2> = std::thread::scope(|sc| {
-            let hs: Vec<_> = grid
-                .chunks(grid.len().div_ceil(t))
-                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom[i], c)))
-                .collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
         let s = P2::new(
             self.m.width as f64 / w as f64,
             self.m.height as f64 / h as f64,
@@ -808,41 +815,70 @@ pub struct Paths {
 impl Paths {
     pub const CELL: f64 = CELL;
 
-    /// Length of the blur for an exposure given as a share of the frame time.
-    pub fn length(&self, exposure: f64) -> f64 {
-        spread(exposure, 0.5, &|k, j| self.real[k][j], self.real[0].len())
+    /// Real movement during the frame at a place between the grid's.
+    pub fn during(&self, p: P2) -> [P2; NODES] {
+        let (w, h) = self.grid;
+        let at = |v: f64, n: usize| {
+            let v = (v / CELL).clamp(0.0, n as f64 - 1.0);
+            let k = (v as usize).min(n.saturating_sub(2));
+            (k, (k + 1).min(n - 1), v - k as f64)
+        };
+        let ((l, r, s), (t, b, u)) = (at(p.x, w), at(p.y, h));
+        std::array::from_fn(|k| {
+            let v = |x: usize, y: usize| self.real[k][y * w + x];
+            let row = |y: usize| v(l, y) * (1.0 - s) + v(r, y) * s;
+            row(t) * (1.0 - u) + row(b) * u
+        })
     }
 
-    /// Real and wanted length of the blur at every place of the grid.
-    pub fn lengths(&self, exposure: f64) -> Vec<(f64, f64)> {
-        let of = |v: &[Vec<P2>], j: usize| moved(exposure, &|k| v[k][j]);
+    /// Way of the picture during an exposure given as a share of the frame time.
+    pub fn length(&self, exposure: f64) -> f64 {
+        let way = |j: usize| {
+            let p = places(exposure, &|k| self.real[k][j]);
+            p.windows(2).map(|p| (p[1] - p[0]).norm()).sum()
+        };
+        quantile((0..self.real[0].len()).map(way), 0.5)
+    }
+
+    /// Real and wanted size of the blur at every place of the grid.
+    pub fn sizes(&self, exposure: f64) -> Vec<(f64, f64)> {
+        let of = |v: &[Vec<P2>], j: usize| size(exposure, &|k| v[k][j]);
         (0..self.real[0].len())
             .map(|j| (of(&self.real, j), of(&self.wanted, j)))
             .collect()
     }
 
-    /// Length by which the wanted blur differs from the real one.
+    /// Size of the difference between the wanted movement and the real one.
     pub fn wrong(&self, exposure: f64) -> f64 {
-        let d = |k: usize, j: usize| self.wanted[k][j] - self.real[k][j];
-        spread(exposure, 0.9, &d, self.real[0].len())
+        let of = |j: usize| size(exposure, &|k| self.wanted[k][j] - self.real[k][j]);
+        quantile((0..self.real[0].len()).map(of), 0.9)
     }
 }
 
-/// Movement during the exposure `e` along nodes `d`.
-fn moved(e: f64, d: &dyn Fn(usize) -> P2) -> f64 {
-    let at = |t: f64| {
+/// Places at the ends and in between of the exposure `e`, along nodes `d`.
+fn places(e: f64, d: &dyn Fn(usize) -> P2) -> [P2; 17] {
+    std::array::from_fn(|i| {
+        let t = (i as f64 / 16.0 - 0.5) * e;
         let z = (t + 0.5) * (NODES - 1) as f64;
         let k = (z as usize).min(NODES - 2);
         d(k) + (d(k + 1) - d(k)) * (z - k as f64)
-    };
-    (at(e / 2.0) - at(-e / 2.0)).norm()
+    })
 }
 
-/// Quantile over the grid of the movement during the exposure.
-fn spread(e: f64, share: f64, d: &dyn Fn(usize, usize) -> P2, n: usize) -> f64 {
-    let mut v: Vec<f64> = (0..n).map(|j| moved(e, &|k| d(k, j))).collect();
+/// Size of the blur along nodes `d`: the length of the straight line that
+/// spreads light as much. A swing that comes back blurs too.
+fn size(e: f64, d: &dyn Fn(usize) -> P2) -> f64 {
+    let p = places(e, d);
+    let mean = p.iter().sum::<P2>() / 17.0;
+    let square = p.iter().map(|p| (p - mean).norm_squared()).sum::<f64>() / 17.0;
+    // 17 even places on a line of length 1 have the variance 18 / (16 * 12).
+    (square * 12.0 * 16.0 / 18.0).sqrt()
+}
+
+fn quantile(v: impl Iterator<Item = f64>, share: f64) -> f64 {
+    let mut v: Vec<f64> = v.collect();
     v.sort_by(f64::total_cmp);
-    v[(n as f64 * share) as usize]
+    v[(v.len() as f64 * share) as usize]
 }
 
 /// Values on a grid of [`CELL`] px that starts at `-margin` cells.
