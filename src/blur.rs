@@ -8,7 +8,7 @@
 //! the movement of things.
 use crate::draw::{GROUP, ROW};
 use crate::follow::Follower;
-use crate::gpu::{Batch, Bind, Gpu, Image, Params, Values};
+use crate::gpu::{Batch, Bind, Gpu, Image, Params, Stage, Started, Values};
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
 use std::collections::HashMap;
@@ -310,11 +310,29 @@ pub struct Repair {
     size: (usize, usize),
     colour: Colour,
     known: HashMap<usize, Known>,
+    jobs: HashMap<usize, Job>,
     follower: Follower,
 }
 
 /// Place and forward-backward error of points, for several exposures.
 type Tracks = Vec<Vec<Option<(P2, f32)>>>;
+
+/// Things on their way to be followed.
+struct Look {
+    started: Started,
+    stage: Stage,
+    /// The frame and a neighbour laid on it, and the direction of time.
+    pairs: Vec<(Image, f32)>,
+}
+
+/// A frame to repair.
+struct Job {
+    look: Look,
+    paths: Arc<Paths>,
+    strength: f64,
+    /// Exposure.
+    e: f64,
+}
 
 /// Movement of things on a grid of [`STEP`] half-size px.
 struct Things {
@@ -336,6 +354,22 @@ impl Repair {
             size,
             colour,
             known: HashMap::new(),
+            jobs: HashMap::new(),
+        }
+    }
+
+    /// Size of the grid on which movement is measured.
+    fn nodes(&self) -> (usize, usize) {
+        let (w, h) = self.half();
+        (w.div_ceil(STEP) + 1, h.div_ceil(STEP) + 1)
+    }
+
+    fn on_grid(&self) -> Params {
+        let (w, h) = self.nodes();
+        Params {
+            coarse: [w as f32, h as f32],
+            cell: STEP as f32,
+            ..Default::default()
         }
     }
 
@@ -542,10 +576,10 @@ impl Repair {
         Ok(Some(c))
     }
 
-    /// Movement of things against the scenery, from the frames around.
-    fn things(&self, i: usize, e: [f64; 3], blur: f64, strength: f64) -> Result<Things, String> {
+    /// Starts to follow things from frame `i` to the frames around.
+    fn look(&self, i: usize, e: [f64; 3]) -> Look {
         let (hw, hh) = self.half();
-        let (gw, gh) = (hw.div_ceil(STEP) + 1, hh.div_ceil(STEP) + 1);
+        let (gw, gh) = self.nodes();
         let (gpu, n) = (&self.gpu, groups(hw, hh));
         use Bind::Image as I;
         let image = || gpu.image(hw, hh);
@@ -554,11 +588,7 @@ impl Repair {
         let sides: Vec<usize> = (0..2)
             .filter(|d| self.known[&i].near[*d].is_some())
             .collect();
-        let grid_params = Params {
-            coarse: [gw as f32, gh as f32],
-            cell: STEP as f32,
-            ..Default::default()
-        };
+        let grid_params = self.on_grid();
         let places = gpu.values(4 * gw * gh);
         let out = gpu.values(4 * gw * gh * sides.len().max(1));
         let mut run = gpu.batch();
@@ -581,8 +611,29 @@ impl Repair {
             self.follower.run(&mut run, &pair, (&places, count), to);
             pairs.push((pair, 2.0 * *d as f32 - 1.0));
         }
-        let found: Vec<Vec<(P2, f32)>> = run
-            .read(&out)?
+        let stage = gpu.stage(4 * gw * gh * sides.len().max(1));
+        Look {
+            started: run.start(&out, &stage),
+            stage,
+            pairs,
+        }
+    }
+
+    /// Movement of things against the scenery.
+    fn things(&self, look: Look, e: f64, blur: f64, strength: f64) -> Result<Things, String> {
+        let (hw, hh) = self.half();
+        let (gw, gh) = self.nodes();
+        let (gpu, n) = (&self.gpu, groups(hw, hh));
+        use Bind::Image as I;
+        let image = || gpu.image(hw, hh);
+        let [t, soft] = [0; 2].map(|_| image());
+        let grid_params = self.on_grid();
+        let pairs = look.pairs;
+        let found = gpu.collect(look.started, &look.stage, |b| -> Vec<f32> {
+            let words = b.as_chunks().0.iter();
+            words.map(|b| f32::from_le_bytes(*b)).collect()
+        })?;
+        let found: Vec<Vec<(P2, f32)>> = found
             .chunks(4 * gw * gh)
             .zip(&pairs)
             .map(|(v, (_, sign))| {
@@ -703,49 +754,66 @@ impl Repair {
         Ok(Things {
             map: chart,
             size: (gw, gh),
-            fast: speed[(speed.len() - 1) * 99 / 100] as f64 * e[1],
+            fast: speed[(speed.len() - 1) * 99 / 100] as f64 * e,
         })
     }
 
-    /// Frame `at` with the blur of the steady camera, or `None` where it has
-    /// that already. `frames` and `e` (exposures) are those of the frame before,
+    /// Starts to measure frame `at`, unless that is done or needless. `frames` and `e` (exposures) are those of the frame before,
     /// the frame itself and the one after; the outer ones are missing at cuts.
-    pub fn frame(
+    pub fn measure(
         &mut self,
         warp: &Warp,
         at: usize,
         k: usize,
         frames: [Option<&Frame>; 3],
         e: [f64; 3],
-    ) -> Result<Option<Values>, String> {
-        let colour = self.colour.clone();
-        let Some(frame) = frames[1] else {
-            return Ok(None);
+    ) -> Result<(), String> {
+        let Some(frame) = frames[1].filter(|_| !self.jobs.contains_key(&at)) else {
+            return Ok(());
         };
+        let colour = self.colour.clone();
         let paths = frame.paths.clone().ok_or("a frame without movement")?;
         let wrong = paths.wrong(e[1]);
         let strength = ((wrong - VISIBLE.0) / (VISIBLE.1 - VISIBLE.0)).clamp(0.0, 1.0)
             * warp.support(k).clamp(0.0, 1.0);
         if strength == 0.0 {
-            return Ok(None);
+            return Ok(());
         }
         for (d, f) in frames.iter().enumerate() {
             if let Some(f) = f {
                 self.know(at + d - 1, f, &colour)?;
             }
         }
-        let blur = paths.length(e[1]);
-        let things = self.things(at, e, blur, strength)?;
+        let job = Job {
+            look: self.look(at, e),
+            paths,
+            strength,
+            e: e[1],
+        };
+        self.jobs.insert(at, job);
+        Ok(())
+    }
+
+    /// Frame `at`, once measured, with the blur of the steady camera, or `None`
+    /// where it has that already.
+    pub fn frame(&mut self, at: usize) -> Result<Option<Values>, String> {
+        let Some(job) = self.jobs.remove(&at) else {
+            return Ok(None);
+        };
+        let (paths, strength, e) = (job.paths, job.strength, job.e);
+        let colour = &self.colour;
+        let blur = paths.length(e);
+        let things = self.things(job.look, e, blur, strength)?;
         let (w, h) = self.size;
         let frame = &self.known[&at].frame;
         let [light, stored] = [0; 2].map(|_| self.gpu.image(w, h));
         let mut run = self.gpu.batch();
         colour.light(&mut run, frame, [&light, &stored], (w, h));
         run.submit();
-        let change = self.solve(at, e[1], blur, &things, &light);
+        let change = self.solve(at, e, blur, &things, &light);
         // Where the steady camera blurs more than the real one did, the finest
         // detail has to go as well.
-        let blurs = paths.lengths(e[1]);
+        let blurs = paths.lengths(e);
         let (gw, gh) = paths.grid;
         let share: Vec<f32> = blurs
             .iter()
@@ -777,7 +845,9 @@ impl Repair {
         let (gpu, known) = (&self.gpu, &self.known[&at]);
         let (w, h) = self.size;
         let (map, fast) = (&things.map, things.fast);
-        let n = blur.max((fast + blur).min(40.0)).ceil().clamp(4.0, 48.0);
+        // Light samples 1.7 px apart are as good as closer ones.
+        let n = 0.6 * blur.max((fast + blur).min(40.0));
+        let n = n.ceil().clamp(4.0, 29.0);
         let p = Params {
             e: e as f32,
             n: n as i32,
@@ -825,7 +895,7 @@ impl Repair {
                 I(8, &y),
             ];
             run.run("back", &p, groups, &binds);
-            for _ in 0..4 {
+            for _ in 0..2 {
                 let binds = [
                     I(2, &y),
                     I(3, &px),
@@ -883,6 +953,7 @@ impl Repair {
 }
 
 /// Every movement replaced by the median around it; single points go astray.
+/// Only every second place was followed; the others get the trust around them.
 fn middle(f: &[(P2, f32)], w: usize) -> Vec<(P2, f32)> {
     let h = f.len() / w;
     let mut out = f.to_vec();
@@ -891,6 +962,19 @@ fn middle(f: &[(P2, f32)], w: usize) -> Vec<(P2, f32)> {
             let near = (y.saturating_sub(1)..(y + 2).min(h))
                 .flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x));
             let near: Vec<P2> = near.filter(|k| f[*k].1 > 0.05).map(|k| f[k].0).collect();
+            if (x + y) % 2 == 1 {
+                let beside = [
+                    (x > 0).then(|| y * w + x - 1),
+                    (x + 1 < w).then_some(y * w + x + 1),
+                    (y > 0).then(|| (y - 1) * w + x),
+                    (y + 1 < h).then_some((y + 1) * w + x),
+                ];
+                let (n, sum) = beside
+                    .iter()
+                    .flatten()
+                    .fold((0, 0.0), |(n, s), k| (n + 1, s + f[*k].1));
+                o.1 = sum / n as f32;
+            }
             if near.len() > 2 {
                 o.0 = P2::from_fn(|c, _| {
                     let mut v: Vec<f32> = near.iter().map(|p| p[c]).collect();

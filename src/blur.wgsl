@@ -143,7 +143,7 @@ fn slope(q: vec2i) -> f32 {
 }
 
 // Places to follow, `u.cell` px apart, with the strength of the edges around;
-// weak ones are not followed.
+// weak ones are not followed, and of the others every second one.
 @compute @workgroup_size(8, 8)
 fn places(@builtin(global_invocation_id) id: vec3u) {
     let nodes = vec2u(u.coarse);
@@ -164,7 +164,7 @@ fn places(@builtin(global_invocation_id) id: vec3u) {
     let k = 4u * (id.y * nodes.x + id.x);
     out[k] = p.x;
     out[k + 1u] = p.y;
-    out[k + 2u] = select(0.0, edge, edge > 0.02);
+    out[k + 2u] = select(0.0, edge, edge > 0.02 && (id.x + id.y) % 2u == 0u);
     out[k + 3u] = 0.0;
 }
 

@@ -2,6 +2,7 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -937,27 +938,43 @@ fn render(
             }
             Ok(w)
         });
-        let mut before: Option<Frame> = None;
-        let mut now = frames.recv().ok().transpose().map_err(Fail::Input)?;
-        while let Some(f) = now {
+        // The frame before, frame `i` and the two after it, as far as there are.
+        let mut near: VecDeque<Frame> = VecDeque::new();
+        loop {
+            let at = (i > 0) as usize;
+            while near.len() < at + 3
+                && let Ok(f) = frames.recv()
+            {
+                near.push_back(f.map_err(Fail::Input)?);
+            }
+            if near.len() == at {
+                break;
+            }
             if i == n {
                 return Err(Fail::Input(
                     "the video has more frames than were analyzed".into(),
                 ));
             }
             let (warp, k) = plan.at(m, i);
-            let after = frames.recv().ok().transpose().map_err(Fail::Input)?;
             let mut better = None;
-            if let (Some(q), Some(w)) = (&mut repair, warp) {
-                let near = [
-                    before.as_ref().filter(|_| k > 0),
-                    Some(&f),
-                    after.as_ref().filter(|_| k + 1 < w.frames()),
-                ];
-                let e = [i.saturating_sub(1), i, (i + 1).min(n - 1)].map(|j| exposure[j]);
-                better = q.frame(w, i, k, near, e).map_err(Fail::Output)?;
+            if let Some(q) = &mut repair {
+                // The next frame is measured while this one is worked out.
+                for j in i..(i + 2).min(n) {
+                    let ((Some(w), k), at) = (plan.at(m, j), at + j - i) else {
+                        continue;
+                    };
+                    let frames = [
+                        (k > 0).then(|| near.get(at - 1)).flatten(),
+                        near.get(at),
+                        near.get(at + 1).filter(|_| k + 1 < w.frames()),
+                    ];
+                    let e = [j.saturating_sub(1), j, (j + 1).min(n - 1)].map(|j| exposure[j]);
+                    q.measure(w, j, k, frames, e).map_err(Fail::Output)?;
+                }
+                better = q.frame(i).map_err(Fail::Output)?;
                 repaired += better.is_some() as usize;
             }
+            let f = &near[at];
             let picture = match &better {
                 Some(v) => Picture::Ready(v),
                 None => Picture::Bytes(&f.bytes),
@@ -974,8 +991,9 @@ fn render(
                 // The writer has failed and tells why.
                 break;
             }
-            before = Some(f);
-            now = after;
+            if i > 0 {
+                near.pop_front();
+            }
             i += 1;
             say("rendered frames", i, n);
         }
