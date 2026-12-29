@@ -89,6 +89,22 @@ fn shaky_at(times: impl Iterator<Item = f64>, scene: impl Fn(usize) -> f64) -> V
         .collect()
 }
 
+/// Such a view with motion blur: each frame is the mean of 8 moments over 80% of
+/// the frame time. `at` gives the moment of the shake for a time in frames.
+fn blurred(frames: usize, at: impl Fn(f64) -> f64) -> Vec<Vec<u8>> {
+    let moments = (0..frames * 8).map(|k| (k / 8) as f64 + 0.8 * ((k % 8) as f64 + 0.5) / 8.0);
+    shaky_at(moments.map(at), |_| 0.0)
+        .chunks(8)
+        .map(|c| {
+            let mean = |k: usize| {
+                let light = |f: &Vec<u8>| (f[k] as f64 / 255.0).powf(2.2);
+                (c.iter().map(light).sum::<f64>() / 8.0).powf(1.0 / 2.2)
+            };
+            (0..W * H).map(|k| (255.0 * mean(k)) as u8).collect()
+        })
+        .collect()
+}
+
 fn encode(path: &str, frames: &[Vec<u8>], args: &[&str]) {
     let mut c = Command::new("ffmpeg")
         .args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray"])
@@ -484,19 +500,7 @@ fn each_shot_is_corrected_on_its_own() {
 fn motion_blur_repair_sharpens_shaken_frames_only_when_asked() {
     let d = Dir::new("blur");
     let (a, m) = (d.at("in.mp4"), d.at("m.json"));
-    // Each frame is the mean of 8 moments over 80% of the frame time.
-    let moments = (0..40 * 8).map(|k| (k / 8) as f64 + 0.8 * ((k % 8) as f64 + 0.5) / 8.0);
-    let frames: Vec<Vec<u8>> = shaky_at(moments, |_| 0.0)
-        .chunks(8)
-        .map(|c| {
-            let mean = |k: usize| {
-                let light = |f: &Vec<u8>| (f[k] as f64 / 255.0).powf(2.2);
-                (c.iter().map(light).sum::<f64>() / 8.0).powf(1.0 / 2.2)
-            };
-            (0..W * H).map(|k| (255.0 * mean(k)) as u8).collect()
-        })
-        .collect();
-    encode(&a, &frames, &H264);
+    encode(&a, &blurred(40, |t| t), &H264);
     assert!(tebure(&["analyze", &a, "--output", &m]).status.success());
     let render = |out: &str, more: &[&str]| {
         let base = ["render", &a, "--motion", &m, "--stabilize", "lock"];
@@ -526,4 +530,41 @@ fn motion_blur_repair_sharpens_shaken_frames_only_when_asked() {
     assert!((0.65..=0.95).contains(&e), "{e}");
     let (before, after) = (edges(&kept), edges(&fixed));
     assert!(after > 1.15 * before, "{before} -> {after}");
+}
+
+#[test]
+fn motion_blur_repair_keeps_the_picture_when_only_the_end_is_shaken() {
+    let d = Dir::new("blur-end");
+    let (a, m) = (d.at("in.mp4"), d.at("m.json"));
+    encode(&a, &blurred(40, |t| 3.0 * (t - 37.0).max(0.0)), &H264);
+    assert!(tebure(&["analyze", &a, "--output", &m]).status.success());
+    let picture = |look: &str| -> Option<Vec<u8>> {
+        let b = d.at(&format!("{look}.mp4"));
+        let base = ["render", &a, "--motion", &m, "--stabilize", "lock"];
+        let more = ["--encoder", "software", "--motion-blur", look];
+        let out = tebure(&[&base[..], &more, &["--output", &b]].concat());
+        if out.status.code() == Some(2) {
+            return None;
+        }
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        eprintln!("{look}: {v}");
+        let o = Command::new("ffmpeg")
+            .args(["-v", "error", "-i", &b, "-pix_fmt", "gray"])
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        Some(o.stdout)
+    };
+    let (kept, Some(fixed)) = (picture("keep").unwrap(), picture("repair")) else {
+        return;
+    };
+    assert_eq!(kept.len(), 40 * W * H);
+    assert_ne!(kept, fixed, "nothing was repaired");
+    for (i, (a, b)) in kept.chunks(W * H).zip(fixed.chunks(W * H)).enumerate() {
+        let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64);
+        let apart = apart.sum::<f64>() / (W * H) as f64;
+        eprintln!("frame {i}: {apart:.2}");
+        assert!(apart < 10.0, "frame {i}: {apart}");
+    }
 }

@@ -236,8 +236,8 @@ pub fn evidence(
     Some(mean)
 }
 
-/// Exposure of every frame of a shot from the evidence of [`Repair::compare`];
-/// the shutter rarely changes.
+/// Exposure of every frame of a shot from its [`evidence`]; the shutter
+/// rarely changes.
 pub fn sequence(evidence: &[Option<Vec<f64>>]) -> Vec<f64> {
     let n = evidence.len();
     // The evidence at `i` is about the frames `i - 1` and `i`.

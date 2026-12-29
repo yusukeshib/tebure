@@ -866,7 +866,7 @@ fn exposures(
     info: &Info,
     m: &MotionFile,
     plan: &Plan,
-    repair: &mut Repair,
+    gpu: Rc<Gpu>,
     colour: &Colour,
 ) -> Res<Vec<f64>> {
     let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref()) else {
@@ -879,7 +879,8 @@ fn exposures(
         "yuv420p"
     };
     let format = Format::holding(name).unwrap();
-    let colour = colour.stored_as(&format, size);
+    // Of its own, as these frames are smaller than those to repair.
+    let mut repair = Repair::new(gpu, (q.width, q.height), colour.stored_as(&format, size));
     let r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
     let say = progress();
     let n = m.times.len();
@@ -892,7 +893,7 @@ fn exposures(
             let i = evidence.len();
             evidence.push(match (&f.paths, &last) {
                 (Some(_), Some(l)) if plan.at(m, i).1 > 0 => {
-                    repair.compare(i, [l, &f], &colour).map_err(Fail::Output)?
+                    repair.compare(i, [l, &f]).map_err(Fail::Output)?
                 }
                 _ => None,
             });
@@ -933,9 +934,8 @@ fn render(
         && let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref())
     {
         let colour = Colour::of(info, full);
-        let mut r = Repair::new(gpu, (q.width, q.height), colour.clone());
-        exposure = exposures(input, info, m, &plan, &mut r, &colour)?;
-        repair = Some(r);
+        exposure = exposures(input, info, m, &plan, gpu.clone(), &colour)?;
+        repair = Some(Repair::new(gpu, (q.width, q.height), colour));
     }
     let r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
     let mut w = sink.create(&file.temp, &m.times).map_err(Fail::Output)?;

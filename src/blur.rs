@@ -332,7 +332,7 @@ struct Things {
 }
 
 impl Repair {
-    /// `size` is that of the analysed picture.
+    /// `size` is that of the analysed picture, `colour` that of all frames given.
     pub fn new(gpu: Rc<Gpu>, size: (usize, usize), colour: Colour) -> Self {
         let half = (size.0.div_ceil(2), size.1.div_ceil(2));
         Repair {
@@ -365,7 +365,8 @@ impl Repair {
     }
 
     /// `at` tells frames apart.
-    fn know(&mut self, at: usize, frame: &Frame, colour: &Colour) -> Result<(), String> {
+    fn know(&mut self, at: usize, frame: &Frame) -> Result<(), String> {
+        let colour = &self.colour;
         self.known.retain(|j, _| j.abs_diff(at) <= 2);
         if self.known.contains_key(&at) {
             return Ok(());
@@ -442,14 +443,9 @@ impl Repair {
     }
 
     /// Evidence for each exposure from frame `at` and the one before it.
-    pub fn compare(
-        &mut self,
-        at: usize,
-        frames: [&Frame; 2],
-        colour: &Colour,
-    ) -> Result<Option<Vec<f64>>, String> {
-        self.know(at - 1, frames[0], colour)?;
-        self.know(at, frames[1], colour)?;
+    pub fn compare(&mut self, at: usize, frames: [&Frame; 2]) -> Result<Option<Vec<f64>>, String> {
+        self.know(at - 1, frames[0])?;
+        self.know(at, frames[1])?;
         let (hw, hh) = self.half();
         let laid = self.gpu.image(hw, hh);
         let out = self.gpu.values(2 * hw * hh);
@@ -650,8 +646,9 @@ impl Repair {
         })
     }
 
-    /// Starts to measure frame `at`, unless that is done or needless. `frames` and `e` (exposures) are those of the frame before,
-    /// the frame itself and the one after; the outer ones are missing at cuts.
+    /// Starts to measure frame `at`, unless that is done or needless. `frames`
+    /// and `e` (exposures) are those of the frame before, the frame itself and
+    /// the one after; the outer ones are missing at cuts.
     pub fn measure(
         &mut self,
         warp: &Warp,
@@ -663,7 +660,6 @@ impl Repair {
         let Some(frame) = frames[1].filter(|_| !self.jobs.contains_key(&at)) else {
             return Ok(());
         };
-        let colour = self.colour.clone();
         let paths = frame.paths.clone().ok_or("a frame without movement")?;
         let wrong = paths.wrong(e[1]);
         let strength = ((wrong - VISIBLE.0) / (VISIBLE.1 - VISIBLE.0)).clamp(0.0, 1.0)
@@ -673,7 +669,7 @@ impl Repair {
         }
         for (d, f) in frames.iter().enumerate() {
             if let Some(f) = f {
-                self.know(at + d - 1, f, &colour)?;
+                self.know(at + d - 1, f)?;
             }
         }
         let job = Job {
