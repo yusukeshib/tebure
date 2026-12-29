@@ -164,7 +164,7 @@ impl Gpu {
         let t = self.texture(size, parts, false);
         let mut bytes = vec![0u8; v.len() * 2];
         crate::blur::rows(&mut bytes, size[0] * parts * 2, |y, line| {
-            for (x, b) in line.chunks_exact_mut(2).enumerate() {
+            for (x, b) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 b.copy_from_slice(&half(v[y * size[0] * parts + x]).to_le_bytes());
             }
         });
@@ -287,8 +287,10 @@ impl Batch<'_> {
             .get_mapped_range(..)
             .map_err(|e| failed(e.to_string()))?;
         Ok(bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect())
     }
 }

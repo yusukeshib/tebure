@@ -304,7 +304,7 @@ impl Colour {
         let (kr, kb, zero) = (self.kr, self.kb, self.zero());
         let mut out = vec![0.0; w * h * 4];
         rows(&mut out, w * 4, |r, line| {
-            for (x, o) in line.chunks_exact_mut(4).enumerate() {
+            for (x, o) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let l = (y.at(x, r) - self.low) / self.luma;
                 let cb = (u.at(x, r) - zero) / self.chroma;
                 let cr = (v.at(x, r) - zero) / self.chroma;

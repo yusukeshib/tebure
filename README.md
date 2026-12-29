@@ -13,7 +13,7 @@ brew install yusukeshib/tap/tebure   # brings ffmpeg
 cargo install tebure                 # needs ffmpeg and ffprobe on the PATH
 ```
 
-Binaries for macOS and Linux are on the
+Binaries for macOS and Linux (glibc 2.28 or later) are on the
 [releases page](https://github.com/yusukeshib/tebure/releases).
 
 ## Use
@@ -66,8 +66,8 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
   still during a pan becomes softer. Very long blur is only partly repaired and
   can look painted, and there is no check of the result: compare before you keep
   it. It works at up to 1920 px, and detail finer than that is not restored.
-- `--motion-blur repair` runs on Metal or Vulkan. The Linux binaries of
-  the releases page are static and cannot load Vulkan; use `cargo install` there.
+- `--motion-blur repair` runs on Metal or Vulkan. Linux needs the driver of the
+  graphics processor and the Vulkan loader (`libvulkan.so.1`).
 - Violent shake, such as walking with a long lens at night, is reduced but not
   removed.
 - Analysis takes about three times the length of the video on an M5 Max that is
