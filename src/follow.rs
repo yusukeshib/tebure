@@ -30,8 +30,8 @@ impl Follower {
     }
 
     /// Follows `count` points from the first value of `pair` to the second. The
-    /// results start at point `off` of `out`: place, whether found, and
-    /// forward-backward error.
+    /// results start at point `off` of `out`: place, weight of the point or 0
+    /// for a lost one, and forward-backward error.
     pub fn run(
         &self,
         run: &mut Batch,
@@ -68,17 +68,16 @@ impl Follower {
         run.track("follow", &params, [count, 1], &binds);
     }
 
-    /// Room for `points` and for `times` results of each.
+    /// Places with their weights, and room for `times` results of each.
     pub fn values(gpu: &Gpu, points: &[P2], times: usize) -> (Values, Values) {
-        let n = points.len().max(1);
-        let v = gpu.values(2 * n);
+        let v = gpu.values(4 * points.len());
         let bytes: Vec<u8> = points
             .iter()
-            .flat_map(|p| [p.x, p.y])
+            .flat_map(|p| [p.x, p.y, 1.0, 0.0])
             .flat_map(f32::to_le_bytes)
             .collect();
         gpu.fill(&v, &bytes);
-        (v, gpu.values(4 * n * times))
+        (v, gpu.values(4 * points.len() * times))
     }
 
     /// The results as [`crate::track::follow`] gives them.

@@ -31,6 +31,7 @@ pub struct Params {
     pub layer: f32,
     pub coarse: [f32; 2],
     pub cell: f32,
+    pub sigma: f32,
 }
 
 impl Params {
@@ -51,7 +52,7 @@ impl Params {
             self.coarse[0].to_bits(),
             self.coarse[1].to_bits(),
             self.cell.to_bits(),
-            0,
+            self.sigma.to_bits(),
         ]
         .iter()
         .flat_map(|x| x.to_le_bytes())
@@ -71,6 +72,16 @@ pub struct Values {
 }
 
 pub struct Stage(wgpu::Buffer);
+
+impl Stage {
+    /// Whether it is for so many values.
+    pub fn holds(&self, len: usize) -> bool {
+        self.0.size() == len as u64 * 4
+    }
+}
+
+/// Commands on their way.
+pub struct Started(Option<wgpu::SubmissionIndex>);
 
 pub enum Bind<'a> {
     Image(u32, &'a Image),
@@ -278,6 +289,30 @@ impl Gpu {
         }))
     }
 
+    /// Waits for the commands and hands over the bytes of the values.
+    pub fn collect<T>(
+        &self,
+        started: Started,
+        stage: &Stage,
+        take: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, String> {
+        let copy = &stage.0;
+        let failed = |e: String| format!("the graphics processor failed: {e}");
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: started.0,
+                timeout: None,
+            })
+            .map_err(|e| failed(e.to_string()))?;
+        let bytes = copy
+            .get_mapped_range(..)
+            .map_err(|e| failed(e.to_string()))?;
+        let out = take(&bytes);
+        drop(bytes);
+        copy.unmap();
+        Ok(out)
+    }
+
     pub fn batch(&self) -> Batch<'_> {
         Batch {
             gpu: self,
@@ -387,30 +422,26 @@ impl Batch<'_> {
         })
     }
 
+    /// Starts the commands; [`Gpu::collect`] gives the bytes of the values.
+    pub fn start(mut self, v: &Values, stage: &Stage) -> Started {
+        let copy = &stage.0;
+        self.encoder
+            .copy_buffer_to_buffer(&v.buffer, 0, copy, 0, v.len as u64 * 4);
+        let index = self.gpu.queue.submit([self.encoder.finish()]);
+        copy.map_async(wgpu::MapMode::Read, .., |_| ());
+        Started(index)
+    }
+
     /// Runs the commands and hands over the bytes of the values.
     pub fn fetch<T>(
-        mut self,
+        self,
         v: &Values,
         stage: &Stage,
         take: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, String> {
-        let copy = &stage.0;
-        self.encoder
-            .copy_buffer_to_buffer(&v.buffer, 0, copy, 0, v.len as u64 * 4);
-        let device = &self.gpu.device;
-        self.gpu.queue.submit([self.encoder.finish()]);
-        copy.map_async(wgpu::MapMode::Read, .., |_| ());
-        let failed = |e: String| format!("the graphics processor failed: {e}");
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| failed(e.to_string()))?;
-        let bytes = copy
-            .get_mapped_range(..)
-            .map_err(|e| failed(e.to_string()))?;
-        let out = take(&bytes);
-        drop(bytes);
-        copy.unmap();
-        Ok(out)
+        let gpu = self.gpu;
+        let started = self.start(v, stage);
+        gpu.collect(started, stage, take)
     }
 }
 

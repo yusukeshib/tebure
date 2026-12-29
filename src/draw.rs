@@ -1,7 +1,8 @@
 //! Resampling of frames on the graphics processor, or without one on the CPU.
-use crate::gpu::{Bind, Gpu, Stage, Values};
+use crate::gpu::{Bind, Gpu, Stage, Started, Values};
 use crate::video::Format;
 use crate::warp::Warp;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// A frame to draw, in main memory or on the graphics processor.
@@ -12,9 +13,19 @@ pub enum Picture<'a> {
 }
 
 /// Draws the output frames.
+///
+/// [`Painter::start`] takes a frame, [`Painter::finish`] gives the oldest one
+/// back. With a second frame on the way the graphics processor never waits.
 pub struct Painter {
     gpu: Option<Rc<Gpu>>,
     memory: Option<Memory>,
+    drawn: VecDeque<Drawn>,
+}
+
+enum Drawn {
+    Bytes(Vec<u8>),
+    /// Bytes of the planes and the words they take.
+    Started(Started, Stage, [(usize, usize); 3]),
 }
 
 /// Buffers for one frame, kept from frame to frame.
@@ -24,7 +35,7 @@ struct Memory {
     src: Values,
     map: Values,
     out: Values,
-    stage: Stage,
+    stages: Vec<Stage>,
 }
 
 /// Invocations of a workgroup, and workgroups in a row.
@@ -33,10 +44,14 @@ pub(crate) const ROW: usize = 1024;
 
 impl Painter {
     pub fn new(gpu: Option<Rc<Gpu>>) -> Self {
-        Painter { gpu, memory: None }
+        Painter {
+            gpu,
+            memory: None,
+            drawn: VecDeque::new(),
+        }
     }
 
-    /// The same as [`Warp::render`], up to rounding.
+    /// Draws one frame, the same as [`Warp::render`] up to rounding.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -48,11 +63,60 @@ impl Painter {
         (w, h): (usize, usize),
         canvas: (usize, usize),
     ) -> Result<Vec<u8>, String> {
+        self.start(warp, i, src, f, full, (w, h), canvas)?;
+        self.finish()
+    }
+
+    /// Frames on the way.
+    pub fn waiting(&self) -> usize {
+        self.drawn.len()
+    }
+
+    /// Takes a frame as it is.
+    pub fn pass(&mut self, frame: Vec<u8>) {
+        self.drawn.push_back(Drawn::Bytes(frame));
+    }
+
+    /// The oldest frame on the way.
+    pub fn finish(&mut self) -> Result<Vec<u8>, String> {
+        let (started, stage, planes) = match self.drawn.pop_front() {
+            Some(Drawn::Bytes(b)) => return Ok(b),
+            Some(Drawn::Started(a, b, c)) => (a, b, c),
+            None => return Err("no frame was started".into()),
+        };
+        let gpu = self.gpu.as_ref().unwrap();
+        let out = gpu.collect(started, &stage, |b| {
+            let mut out = Vec::with_capacity(planes.iter().map(|p| p.0).sum());
+            let mut at = 0;
+            for (bytes, words) in planes {
+                out.extend_from_slice(&b[at..at + bytes]);
+                at += 4 * words;
+            }
+            out
+        });
+        self.memory.as_mut().unwrap().stages.push(stage);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        &mut self,
+        warp: &Warp,
+        i: usize,
+        src: Picture,
+        f: &Format,
+        full: bool,
+        (w, h): (usize, usize),
+        canvas: (usize, usize),
+    ) -> Result<(), String> {
         let bytes = f.bytes();
         let gpu = match (&self.gpu, src) {
             (Some(g), Picture::Bytes(b)) if g.holds(b.len() + 4) => g,
             (Some(g), Picture::Ready(_)) => g,
-            (_, Picture::Bytes(b)) => return Ok(warp.render(i, b, f, full, (w, h), canvas)),
+            (_, Picture::Bytes(b)) => {
+                self.pass(warp.render(i, b, f, full, (w, h), canvas));
+                return Ok(());
+            }
             (None, Picture::Ready(_)) => return Err("no graphics processor".into()),
         };
         let (map, grid) = warp.mesh(i);
@@ -66,10 +130,10 @@ impl Painter {
                 src: gpu.values(size[0].div_ceil(4)),
                 map: gpu.values(2 * size[2]),
                 out: gpu.values(size[1]),
-                stage: gpu.stage(size[1]),
+                stages: Vec::new(),
             });
         }
-        let m = self.memory.as_ref().unwrap();
+        let m = self.memory.as_mut().unwrap();
         let src = match src {
             Picture::Bytes(b) => {
                 gpu.fill(&m.src, b);
@@ -134,15 +198,13 @@ impl Painter {
             first += from[k].0 * from[k].1;
             word += words[k];
         }
-        run.fetch(&m.out, &m.stage, |b| {
-            let mut out = Vec::with_capacity(f.size(canvas.0, canvas.1));
-            let mut at = 0;
-            for k in 0..3 {
-                out.extend_from_slice(&b[at..at + to[k].0 * to[k].1 * bytes]);
-                at += 4 * words[k];
-            }
-            out
-        })
+        // Frames of another size may still have been on the way.
+        let stage = m.stages.pop().filter(|s| s.holds(size[1]));
+        let stage = stage.unwrap_or_else(|| gpu.stage(size[1]));
+        let started = run.start(&m.out, &stage);
+        let planes = [0, 1, 2].map(|k| (to[k].0 * to[k].1 * bytes, words[k]));
+        self.drawn.push_back(Drawn::Started(started, stage, planes));
+        Ok(())
     }
 }
 

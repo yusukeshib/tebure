@@ -13,7 +13,7 @@ struct Params {
     layer: f32,      // place of the exposure in `shift`
     coarse: vec2f,   // size of the coarse map
     cell: f32,       // px between its nodes
-    pad: f32,
+    sigma: f32,      // of a Gaussian; 0 for a third of the radius
 }
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -107,7 +107,7 @@ fn dump(@builtin(global_invocation_id) id: vec3u) {
 }
 
 fn gauss(p: texture_2d<f32>, at: vec2i, step: vec2i) -> vec4f {
-    let sigma = f32(u.r) / 3.0;
+    let sigma = select(f32(u.r) / 3.0, u.sigma, u.sigma > 0.0);
     var v = vec4f(0.0);
     var w = 0.0;
     for (var k = -u.r; k <= u.r; k++) {
@@ -123,6 +123,116 @@ fn blur_x(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
     textureStore(o, q, gauss(a, q, vec2i(1, 0)));
+}
+
+@compute @workgroup_size(8, 8)
+fn blur_y(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    textureStore(o, q, gauss(a, q, vec2i(0, 1)));
+}
+
+fn slope(q: vec2i) -> f32 {
+    var g = vec2f(0.0);
+    for (var k = -1; k <= 1; k++) {
+        let w = f32(2 - abs(k));
+        g.x += w * (load(a, q + vec2i(1, k)).x - load(a, q + vec2i(-1, k)).x);
+        g.y += w * (load(a, q + vec2i(k, 1)).x - load(a, q + vec2i(k, -1)).x);
+    }
+    return min(length(g) / 20.0, 1.0);
+}
+
+// Places to follow, `u.cell` px apart, with the strength of the edges around;
+// weak ones are not followed.
+@compute @workgroup_size(8, 8)
+fn places(@builtin(global_invocation_id) id: vec3u) {
+    let nodes = vec2u(u.coarse);
+    if (any(id.xy >= nodes)) { return; }
+    let n = vec2i(textureDimensions(a));
+    let ratio = vec2f(n) / (u.coarse - 1.0);
+    let at = vec2f(min(id.xy, nodes - 2u));
+    let m = (at + 0.5) * ratio - 0.5;
+    var v = vec2f(0.0);
+    for (var y = i32(ceil(m.y - ratio.y)); y <= i32(floor(m.y + ratio.y)); y++) {
+        for (var x = i32(ceil(m.x - ratio.x)); x <= i32(floor(m.x + ratio.x)); x++) {
+            let w = max(1.0 - abs(vec2f(f32(x), f32(y)) - m) / ratio, vec2f(0.0));
+            v += w.x * w.y * vec2f(slope(clamp(vec2i(x, y), vec2i(0), n - 1)), 1.0);
+        }
+    }
+    let edge = v.x / v.y;
+    let p = min(vec2f(id.xy) * u.cell, vec2f(n) - 1.0);
+    let k = 4u * (id.y * nodes.x + id.x);
+    out[k] = p.x;
+    out[k + 1u] = p.y;
+    out[k + 2u] = select(0.0, edge, edge > 0.02);
+    out[k + 3u] = 0.0;
+}
+
+// How much detail `b` has: its distance from its blurred copy.
+@compute @workgroup_size(8, 8)
+fn busy(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    let d = abs(load(b, q).x - gauss(a, q, vec2i(0, 1)).x);
+    textureStore(o, q, vec4f(d, 0.0, 0.0, 0.0));
+}
+
+// What the movement found leaves unexplained between the two pictures in `b`.
+@compute @workgroup_size(8, 8)
+fn miss(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    let p = vec2f(q);
+    let there = p + u.gain * things(p).xy / 2.0;
+    let v = textureSampleLevel(b, s, (there + 0.5) / vec2f(dims()), 0.0).y;
+    textureStore(o, q, vec4f(abs(v - load(b, q).x), 0.0, 0.0, 0.0));
+}
+
+// How well it explains them, from `b` (missing) and `d` (detail) or, if better,
+// as before in `a`.
+@compute @workgroup_size(8, 8)
+fn fit(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    let at = q * i32(u.cell);
+    let v = load(b, at).x / (4.0 + 0.45 * load(d, at).x);
+    textureStore(o, q, vec4f(max(exp(-v * v * v * v), load(a, q).x), 0.0, 0.0, 0.0));
+}
+
+fn sure(q: vec2i) -> f32 {
+    return load(b, q).z * load(a, q).x;
+}
+
+// The coarse map for `things`: movement and usable places `b`, fits `a`. The
+// repair fades out towards places without a blur model.
+@compute @workgroup_size(8, 8)
+fn chart(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    let n = dims();
+    if (any(q >= n)) { return; }
+    var apply = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let m = q + vec2i(x, y);
+            if (any(m < vec2i(0)) || any(m >= n)) { continue; }
+            var least = 1.0;
+            for (var k = 0; k < 9; k++) {
+                least = min(least, sure(m + vec2i(k % 3, k / 3) - 1));
+            }
+            apply += least / 9.0;
+        }
+    }
+    textureStore(o, q, vec4f(load(b, q).xy, sure(q), apply * u.gain));
+}
+
+// Share of the finest detail to keep. Where the steady camera blurs more than
+// the real one did (`a`), it has to go.
+@compute @workgroup_size(8, 8)
+fn finest(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    let trust = things(vec2f(q) * CELL).z;
+    textureStore(o, q, vec4f(1.0 - u.gain * trust * (1.0 - load(a, q).x), 0.0, 0.0, 0.0));
 }
 
 // The picture `b` without its blurred copy.

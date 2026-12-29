@@ -78,21 +78,6 @@ impl Plane {
         self.v[y * self.w + x]
     }
 
-    fn sample(&self, x: f32, y: f32) -> f32 {
-        let side = |x: f32, n: usize| {
-            let x = x.clamp(0.0, (n - 1) as f32);
-            let k = (x as usize).min(n.max(2) - 2);
-            (k, (k + 1).min(n - 1), x - k as f32)
-        };
-        let ((x0, x1, fx), (y0, y1, fy)) = (side(x, self.w), side(y, self.h));
-        (self.at(x0, y0) * (1.0 - fx) + self.at(x1, y0) * fx) * (1.0 - fy)
-            + (self.at(x0, y1) * (1.0 - fx) + self.at(x1, y1) * fx) * fy
-    }
-
-    fn map(&self, f: impl Fn(f32) -> f32 + Sync) -> Self {
-        Plane::new(self.w, self.h, |x, y| f(self.at(x, y)))
-    }
-
     fn gauss(&self, sigma: f32) -> Self {
         let r = (3.0 * sigma).ceil() as i64;
         let k: Vec<f32> = (-r..=r)
@@ -130,49 +115,6 @@ impl Plane {
             line(y, self.h).map(|y| t.at(x, y)).fold(t.at(x, y), pick)
         })
     }
-}
-
-/// Resampling of a line of `n` px to `m`: first source px and weights.
-fn weights(n: usize, m: usize) -> Vec<(usize, Vec<f32>)> {
-    let ratio = n as f64 / m as f64;
-    let reach = ratio.max(1.0);
-    (0..m)
-        .map(|k| {
-            let c = (k as f64 + 0.5) * ratio - 0.5;
-            let (a, b) = ((c - reach).ceil(), (c + reach).floor());
-            let at = |x: f64| x.clamp(0.0, n as f64 - 1.0) as usize;
-            let first = at(a);
-            let mut w = vec![0.0; at(b) - first + 1];
-            for x in a as i64..=b as i64 {
-                w[at(x as f64) - first] += (1.0 - (x as f64 - c).abs() / reach).max(0.0) as f32;
-            }
-            let s: f32 = w.iter().sum();
-            w.iter_mut().for_each(|x| *x /= s);
-            (first, w)
-        })
-        .collect()
-}
-
-fn resize(src: &Plane, w: usize, h: usize) -> Plane {
-    if (src.w, src.h) == (w, h) {
-        return src.clone();
-    }
-    let (kx, ky) = (weights(src.w, w), weights(src.h, h));
-    let t = Plane::new(w, src.h, |x, y| {
-        let (a, k) = &kx[x];
-        let row = &src.v[y * src.w + a..];
-        k.iter().zip(row).map(|(k, v)| k * v).sum()
-    });
-    let mut v = vec![0.0; w * h];
-    rows(&mut v, w, |y, line| {
-        let (a, k) = &ky[y];
-        for (j, k) in k.iter().enumerate() {
-            for (o, v) in line.iter_mut().zip(&t.v[(a + j) * w..]) {
-                *o += k * v;
-            }
-        }
-    });
-    Plane { w, h, v }
 }
 
 /// Relation of stored values to light.
@@ -308,10 +250,9 @@ impl Colour {
         frame: &Values,
         [light, stored, change]: [&Image; 3],
         (w, h): (usize, usize),
-        fine: &Plane,
+        (map, nodes): (&Image, (usize, usize)),
     ) -> Values {
         use Bind::Image as I;
-        let map = gpu.upload([fine.w, fine.h, 0], 1, &fine.v);
         let [a, b] = [0; 2].map(|_| gpu.image(w, h));
         let out = gpu.values(self.words());
         let n = groups(w, h);
@@ -320,19 +261,19 @@ impl Colour {
         run.colour("differ", &self.params(), n, &binds);
         let p = Params {
             r: 9,
-            coarse: [fine.w as f32, fine.h as f32],
+            coarse: [nodes.0 as f32, nodes.1 as f32],
             cell: Paths::CELL as f32,
             ..Default::default()
         };
         run.run("blur_x", &p, n, &[I(2, &a), I(8, &b)]);
         let last = gpu.image(w, h);
-        let binds = [Bind::Sampler, I(2, &b), I(3, &a), I(4, &map), I(8, &last)];
+        let binds = [Bind::Sampler, I(2, &b), I(3, &a), I(4, map), I(8, &last)];
         run.run("soften", &p, n, &binds);
         let binds = [
             Bind::Sampler,
             I(2, &last),
             I(3, stored),
-            I(4, &map),
+            I(4, map),
             Bind::Values(6, frame),
             Bind::Values(7, &out),
         ];
@@ -377,10 +318,12 @@ type Tracks = Vec<Vec<Option<(P2, f32)>>>;
 
 /// Movement of things on a grid of [`STEP`] half-size px.
 struct Things {
-    /// px per frame at the working size.
-    own: [Plane; 2],
-    /// Where the blur model holds.
-    sure: Plane,
+    /// px per frame at the working size, where the blur model holds, and the
+    /// share of the repair to apply.
+    map: Image,
+    size: (usize, usize),
+    /// Nearly the longest movement.
+    fast: f64,
 }
 
 impl Repair {
@@ -491,30 +434,8 @@ impl Repair {
         );
     }
 
-    /// [`Self::pair`] for several exposures, as pictures from 0 to 255.
-    fn pictures(&self, at: (usize, usize), e: &[(f64, f64)]) -> Result<Vec<[Plane; 2]>, String> {
-        let (hw, hh) = self.half();
-        let none = (self.gpu.upload([1, 1, 1], 4, &[0.0; 4]), [1; 3]);
-        let out = self.gpu.values(2 * hw * hh * e.len());
-        let t = self.gpu.image(hw, hh);
-        let mut run = self.gpu.batch();
-        for (k, e) in e.iter().enumerate() {
-            self.pair(&mut run, at, *e, &none, &t);
-            let p = Params {
-                off: (2 * hw * hh * k) as u32,
-                ..Default::default()
-            };
-            let n = [hw.div_ceil(8), hh.div_ceil(8)];
-            run.run("dump", &p, n, &[Bind::Image(2, &t), Bind::Values(10, &out)]);
-        }
-        let v = run.read(&out)?;
-        Ok(v.chunks(2 * hw * hh)
-            .map(|v| [0, 1].map(|c| Plane::new(hw, hh, |x, y| v[2 * (y * hw + x) + c])))
-            .collect())
-    }
-
-    /// Follows points (half-size px) from the first of [`Self::pictures`] to the
-    /// second.
+    /// Follows points (half-size px) from the first picture of
+    /// [`Self::pair`] to the second.
     fn follow(
         &self,
         at: (usize, usize),
@@ -622,63 +543,77 @@ impl Repair {
     }
 
     /// Movement of things against the scenery, from the frames around.
-    fn things(&self, i: usize, e: [f64; 3], blur: f64) -> Result<Things, String> {
+    fn things(&self, i: usize, e: [f64; 3], blur: f64, strength: f64) -> Result<Things, String> {
         let (hw, hh) = self.half();
         let (gw, gh) = (hw.div_ceil(STEP) + 1, hh.div_ceil(STEP) + 1);
-        let mut found = Vec::new();
-        for d in 0..2 {
-            if self.known[&i].near[d].is_none() {
-                continue;
-            }
-            let j = i + 2 * d - 1;
-            let Some([a, b]) = self.pictures((i, j), &[(e[1], e[2 * d])])?.pop() else {
-                continue;
+        let (gpu, n) = (&self.gpu, groups(hw, hh));
+        use Bind::Image as I;
+        let image = || gpu.image(hw, hh);
+        let [t, soft] = [0; 2].map(|_| image());
+        let none = (gpu.upload([1, 1, 1], 4, &[0.0; 4]), [1; 3]);
+        let sides: Vec<usize> = (0..2)
+            .filter(|d| self.known[&i].near[*d].is_some())
+            .collect();
+        let grid_params = Params {
+            coarse: [gw as f32, gh as f32],
+            cell: STEP as f32,
+            ..Default::default()
+        };
+        let places = gpu.values(4 * gw * gh);
+        let out = gpu.values(4 * gw * gh * sides.len().max(1));
+        let mut run = gpu.batch();
+        let mut pairs = Vec::new();
+        for (k, d) in sides.iter().enumerate() {
+            let pair = image();
+            let e = (e[1], e[2 * d]);
+            self.pair(&mut run, (i, i + 2 * d - 1), e, &none, &pair);
+            let p = Params {
+                r: 5,
+                sigma: 1.5,
+                ..Default::default()
             };
-            let soft = a.gauss(1.5);
-            let edges = Plane::new(hw, hh, |x, y| {
-                let at = |dx: i32, dy: i32| {
-                    let x = (x as i32 + dx).clamp(0, hw as i32 - 1) as usize;
-                    soft.at(x, (y as i32 + dy).clamp(0, hh as i32 - 1) as usize)
-                };
-                let gx =
-                    at(1, -1) - at(-1, -1) + 2.0 * (at(1, 0) - at(-1, 0)) + at(1, 1) - at(-1, 1);
-                let gy =
-                    at(-1, 1) - at(-1, -1) + 2.0 * (at(0, 1) - at(0, -1)) + at(1, 1) - at(1, -1);
-                (gx.hypot(gy) / 20.0).min(1.0)
-            });
-            let edges = resize(&edges, gw - 1, gh - 1);
-            let sign = 2.0 * d as f32 - 1.0;
-            let edge = |k: usize| edges.at((k % gw).min(gw - 2), (k / gw).min(gh - 2));
-            let on: Vec<usize> = (0..gw * gh).filter(|k| edge(*k) > 0.02).collect();
-            let points: Vec<P2> = on
-                .iter()
-                .map(|k| {
-                    P2::new(
-                        ((k % gw * STEP) as f32).min(hw as f32 - 1.0),
-                        ((k / gw * STEP) as f32).min(hh as f32 - 1.0),
-                    )
-                })
-                .collect();
-            let mut f = vec![(P2::zeros(), 0.0f32); gw * gh];
-            let tracks = self.follow((i, j), &[(e[1], e[2 * d])], &points)?.remove(0);
-            for ((k, p), q) in on.iter().zip(&points).zip(tracks) {
-                if let Some((q, e)) = q {
-                    f[*k] = ((q - p) * sign, (-(e / 0.7).powi(2)).exp() * edge(*k));
-                }
-            }
-            found.push((middle(&f, gw), a, b, sign));
+            run.run("blur_x", &p, n, &[I(2, &pair), I(8, &t)]);
+            run.run("blur_y", &p, n, &[I(2, &t), I(8, &soft)]);
+            let binds = [I(2, &soft), Bind::Values(10, &places)];
+            run.run("places", &grid_params, groups(gw, gh), &binds);
+            let count = gw * gh;
+            let to = (&out, k * count);
+            self.follower.run(&mut run, &pair, (&places, count), to);
+            pairs.push((pair, 2.0 * *d as f32 - 1.0));
         }
+        let found: Vec<Vec<(P2, f32)>> = run
+            .read(&out)?
+            .chunks(4 * gw * gh)
+            .zip(&pairs)
+            .map(|(v, (_, sign))| {
+                let v = v.as_chunks::<4>().0.iter().enumerate();
+                let f: Vec<_> = v
+                    .map(|(k, &[x, y, edge, e])| {
+                        if edge == 0.0 {
+                            return (P2::zeros(), 0.0);
+                        }
+                        let p = P2::new(
+                            ((k % gw * STEP) as f32).min(hw as f32 - 1.0),
+                            ((k / gw * STEP) as f32).min(hh as f32 - 1.0),
+                        );
+                        let sure = (-(e / 0.7).powi(2)).exp() * edge;
+                        ((P2::new(x, y) - p) * *sign, sure)
+                    })
+                    .collect();
+                middle(&f, gw)
+            })
+            .collect();
         let grid = |f: &(dyn Fn(usize) -> f32 + Sync)| Plane::new(gw, gh, |x, y| f(y * gw + x));
         // Both neighbours should show the same movement.
         let (r, cf): (Vec<P2>, Vec<f32>) = (0..gw * gh)
             .map(|k| match &found[..] {
                 [a, b] => {
-                    let ((p, cp), (q, cq)) = (a.0[k], b.0[k]);
+                    let ((p, cp), (q, cq)) = (a[k], b[k]);
                     let r = (p * cp + q * cq + (p + q) * 1e-4) / (cp + cq + 2e-4);
                     let apart = (p - q).norm() * cp.min(cq) / (cp.max(cq) + 1e-4);
                     (r, cp.max(cq) * (-(apart / 3.0).powi(2)).exp())
                 }
-                [a, ..] => a.0[k],
+                [a, ..] => a[k],
                 [] => (P2::zeros(), 0.0),
             })
             .unzip();
@@ -724,31 +659,51 @@ impl Repair {
         });
         let r = ((blur as f32 / 4.0 + 3.0).max(6.0) * s) as usize;
         let (wide, narrow) = (moving.extreme(r, f32::max), moving.extreme(r, f32::min));
-        // The movement found has to explain the neighbours.
-        let mut fits = grid(&|_| 0.0);
-        for (_, a, b, sign) in &found {
-            let soft = a.gauss(8.0);
-            let detail = Plane::new(hw, hh, |x, y| (a.at(x, y) - soft.at(x, y)).abs()).gauss(8.0);
-            let miss = Plane::new(hw, hh, |x, y| {
-                let (gx, gy) = (x as f32 * s, y as f32 * s);
-                let d = [0, 1].map(|c| own[c].sample(gx, gy) * sign);
-                (b.sample(x as f32 + d[0], y as f32 + d[1]) - a.at(x, y)).abs()
+        let map: Vec<f32> = (0..gw * gh)
+            .flat_map(|k| {
+                let steady = t10.v[k] > 0.12 && (spread.v[k] / (t10.v[k] + 1e-3)).sqrt() < 1.0;
+                let use_ = (moving.v[k] == 0.0 || steady) && wide.v[k] == narrow.v[k];
+                [2.0 * own[0].v[k], 2.0 * own[1].v[k], use_ as u8 as f32, 0.0]
             })
-            .gauss(4.0);
-            let fit = Plane::new(gw, gh, |x, y| {
-                let (x, y) = ((x * STEP).min(hw - 1), (y * STEP).min(hh - 1));
-                (-(miss.at(x, y) / (4.0 + 0.45 * detail.at(x, y))).powi(4)).exp()
-            });
-            fits = grid(&|k| fits.v[k].max(fit.v[k]));
+            .collect();
+        let mut speed: Vec<f32> = map.chunks(4).map(|v| v[0].hypot(v[1])).collect();
+        speed.sort_by(f32::total_cmp);
+        let map = gpu.upload([gw, gh, 0], 4, &map);
+        // The movement found has to explain the neighbours.
+        let mut fits = gpu.upload([1, 1, 0], 1, &[0.0]);
+        let [detail, missing] = [0; 2].map(|_| image());
+        let mut run = gpu.batch();
+        for (pair, sign) in &pairs {
+            let r = |r: i32| Params {
+                r,
+                gain: *sign,
+                ..grid_params
+            };
+            run.run("blur_x", &r(24), n, &[I(2, pair), I(8, &t)]);
+            run.run("busy", &r(24), n, &[I(2, &t), I(3, pair), I(8, &soft)]);
+            run.run("blur_x", &r(24), n, &[I(2, &soft), I(8, &t)]);
+            run.run("blur_y", &r(24), n, &[I(2, &t), I(8, &detail)]);
+            let binds = [Bind::Sampler, I(3, pair), I(4, &map), I(8, &soft)];
+            run.run("miss", &r(0), n, &binds);
+            run.run("blur_x", &r(12), n, &[I(2, &soft), I(8, &t)]);
+            run.run("blur_y", &r(12), n, &[I(2, &t), I(8, &missing)]);
+            let better = gpu.image(gw, gh);
+            let binds = [I(2, &fits), I(3, &missing), I(5, &detail), I(8, &better)];
+            run.run("fit", &grid_params, groups(gw, gh), &binds);
+            fits = better;
         }
-        let sure = grid(&|k| {
-            let steady = t10.v[k] > 0.12 && (spread.v[k] / (t10.v[k] + 1e-3)).sqrt() < 1.0;
-            let use_ = (moving.v[k] == 0.0 || steady) && wide.v[k] == narrow.v[k];
-            if use_ { fits.v[k] } else { 0.0 }
-        });
+        let chart = gpu.image(gw, gh);
+        let p = Params {
+            gain: strength as f32,
+            ..Default::default()
+        };
+        let binds = [I(2, &fits), I(3, &map), I(8, &chart)];
+        run.run("chart", &p, groups(gw, gh), &binds);
+        run.submit();
         Ok(Things {
-            own: own.map(|p| p.map(|v| 2.0 * v)),
-            sure,
+            map: chart,
+            size: (gw, gh),
+            fast: speed[(speed.len() - 1) * 99 / 100] as f64 * e[1],
         })
     }
 
@@ -780,69 +735,53 @@ impl Repair {
             }
         }
         let blur = paths.length(e[1]);
-        let things = self.things(at, e, blur)?;
+        let things = self.things(at, e, blur, strength)?;
         let (w, h) = self.size;
         let frame = &self.known[&at].frame;
         let [light, stored] = [0; 2].map(|_| self.gpu.image(w, h));
         let mut run = self.gpu.batch();
         colour.light(&mut run, frame, [&light, &stored], (w, h));
         run.submit();
-        let change = self.solve(at, e[1], blur, strength, &things, &light);
+        let change = self.solve(at, e[1], blur, &things, &light);
         // Where the steady camera blurs more than the real one did, the finest
         // detail has to go as well.
         let blurs = paths.lengths(e[1]);
         let (gw, gh) = paths.grid;
-        let cell = Paths::CELL as f32 / (2 * STEP) as f32;
-        let fine = Plane::new(gw, gh, |x, y| {
-            let (real, wanted) = blurs[y * gw + x];
-            let share = ((1.0 + real) / (1.0 + wanted)).min(1.0) as f32;
-            let sure = things.sure.sample(x as f32 * cell, y as f32 * cell);
-            1.0 - strength as f32 * sure * (1.0 - share)
-        });
+        let share: Vec<f32> = blurs
+            .iter()
+            .map(|(real, wanted)| ((1.0 + real) / (1.0 + wanted)).min(1.0) as f32)
+            .collect();
+        let share = self.gpu.upload([gw, gh, 0], 1, &share);
+        let map = self.gpu.image(gw, gh);
+        let p = Params {
+            gain: strength as f32,
+            coarse: [things.size.0 as f32, things.size.1 as f32],
+            cell: 2.0 * STEP as f32,
+            ..Default::default()
+        };
+        let mut run = self.gpu.batch();
+        let binds = [
+            Bind::Sampler,
+            Bind::Image(2, &share),
+            Bind::Image(4, &things.map),
+            Bind::Image(8, &map),
+        ];
+        run.run("finest", &p, groups(gw, gh), &binds);
+        run.submit();
+        let fine = (&map, (gw, gh));
         let all = [&light, &stored, &change];
-        Ok(Some(colour.add(&self.gpu, frame, all, (w, h), &fine)))
+        Ok(Some(colour.add(&self.gpu, frame, all, (w, h), fine)))
     }
 
-    fn solve(
-        &self,
-        at: usize,
-        e: f64,
-        blur: f64,
-        strength: f64,
-        things: &Things,
-        source: &Image,
-    ) -> Image {
+    fn solve(&self, at: usize, e: f64, blur: f64, things: &Things, source: &Image) -> Image {
         let (gpu, known) = (&self.gpu, &self.known[&at]);
         let (w, h) = self.size;
-        let sure = &things.sure;
-        let mut speed: Vec<f32> = (0..sure.v.len())
-            .map(|k| things.own[0].v[k].hypot(things.own[1].v[k]) * e as f32)
-            .collect();
-        speed.sort_by(f32::total_cmp);
-        let fast = speed[(speed.len() - 1) * 99 / 100] as f64;
-        // Fade the repair out towards places without a blur model.
-        let apply = sure.extreme(1, f32::min);
-        let apply = Plane::new(sure.w, sure.h, |x, y| {
-            let line = |a: usize, n: usize| a.saturating_sub(1)..(a + 2).min(n);
-            let v = line(y, sure.h).flat_map(|y| line(x, sure.w).map(move |x| (x, y)));
-            v.map(|(x, y)| apply.at(x, y)).sum::<f32>() / 9.0
-        });
-        let map: Vec<f32> = (0..sure.v.len())
-            .flat_map(|k| {
-                [
-                    things.own[0].v[k],
-                    things.own[1].v[k],
-                    sure.v[k],
-                    apply.v[k] * strength as f32,
-                ]
-            })
-            .collect();
-        let map = gpu.upload([sure.w, sure.h, 0], 4, &map);
+        let (map, fast) = (&things.map, things.fast);
         let n = blur.max((fast + blur).min(40.0)).ceil().clamp(4.0, 48.0);
         let p = Params {
             e: e as f32,
             n: n as i32,
-            coarse: [sure.w as f32, sure.h as f32],
+            coarse: [things.size.0 as f32, things.size.1 as f32],
             cell: 2.0 * STEP as f32,
             ..self.params(known)
         };
@@ -872,7 +811,7 @@ impl Repair {
                 Bind::Sampler,
                 I(2, &z),
                 I(3, &frame),
-                I(4, &map),
+                I(4, map),
                 I(6, &known.real),
                 I(8, &t),
             ];
@@ -881,7 +820,7 @@ impl Repair {
                 Bind::Sampler,
                 I(2, &t),
                 I(3, &z),
-                I(4, &map),
+                I(4, map),
                 I(6, &known.real),
                 I(8, &y),
             ];
@@ -930,7 +869,7 @@ impl Repair {
             Bind::Sampler,
             I(2, &x),
             I(3, &frame),
-            I(4, &map),
+            I(4, map),
             I(6, &known.real),
             I(7, &known.wanted),
             I(8, &out),
@@ -1069,7 +1008,7 @@ mod tests {
             let mut frame = one(100 * level).repeat(p[0].0 * p[0].1);
             frame.extend(one(110 * level).repeat(p[1].0 * p[1].1));
             frame.extend(one(150 * level).repeat(p[2].0 * p[2].1));
-            let all = Plane::new(2, 2, |_, _| 1.0);
+            let all = gpu.upload([2, 2, 0], 1, &[1.0; 4]);
             let stored = gpu.values(c.words());
             gpu.fill(&stored, &frame);
             // Light of grey of the same luma, by the standards.
@@ -1098,7 +1037,13 @@ mod tests {
                         .flat_map(|_| [change[0], change[1], change[2], 0.0])
                         .collect();
                     let change = gpu.upload([w, h, 0], 4, &change);
-                    let out = c.add(&gpu, &stored, [&light, &small, &change], (w, h), &all);
+                    let out = c.add(
+                        &gpu,
+                        &stored,
+                        [&light, &small, &change],
+                        (w, h),
+                        (&all, (2, 2)),
+                    );
                     let stage = gpu.stage(c.words());
                     let run = gpu.batch();
                     run.fetch(&out, &stage, |b| b[..frame.len()].to_vec())
@@ -1129,18 +1074,6 @@ mod tests {
                     assert!((*v as f32 - want).abs() <= 1.5, "{name} {v} {want}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn resizing_keeps_a_slope() {
-        let p = Plane::new(64, 32, |x, y| 2.0 * x as f32 + y as f32);
-        for (w, h) in [(32, 16), (45, 23), (128, 64)] {
-            let q = resize(&p, w, h);
-            let (x, y) = (w / 2, h / 2);
-            let at = |k: usize, n: f32, m: usize| (k as f32 + 0.5) * n / m as f32 - 0.5;
-            let want = 2.0 * at(x, 64.0, w) + at(y, 32.0, h);
-            assert!((q.at(x, y) - want).abs() < 0.05);
         }
     }
 }

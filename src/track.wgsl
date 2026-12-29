@@ -14,7 +14,7 @@ struct Params {
 @group(0) @binding(3) var b: texture_2d<f32>;
 @group(0) @binding(4) var o: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var o2: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(6) var<storage, read> points: array<vec2f>;
+@group(0) @binding(6) var<storage, read> points: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> found: array<vec4f>;
 
 const COARSE = 2;
@@ -151,14 +151,18 @@ fn both(id: u32, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec4f {
 
 @compute @workgroup_size(64)
 fn follow(@builtin(workgroup_id) at: vec3u, @builtin(local_invocation_index) id: u32) {
-    if (id == 0u) { whole = vec3f(points[at.x], 0.0); }
-    let p = workgroupUniformLoad(&whole).xy;
-    var r = both(id, p, p, u.levels - 1, COARSE);
+    // Place and weight; those without weight are left out.
+    if (id == 0u) { whole = points[at.x].xyz; }
+    let point = workgroupUniformLoad(&whole);
+    let p = point.xy;
+    var r = vec4f(0.0);
+    if (point.z > 0.0) { r = both(id, p, p, u.levels - 1, COARSE); }
     if (r.z > 0.0) {
         for (var lo = COARSE - 1; lo >= 0; lo--) {
             let n = both(id, p, r.xy, lo + 1, lo);
             if (n.z > 0.0 && length(n.xy - r.xy) < 3.0 && n.w < r.w + 0.2) { r = n; }
         }
     }
+    r.z *= point.z;
     if (id == 0u) { found[u.off + at.x] = r; }
 }

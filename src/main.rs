@@ -962,13 +962,15 @@ fn render(
                 Some(v) => Picture::Ready(v),
                 None => Picture::Bytes(&f.bytes),
             };
-            let g = match warp {
+            match warp {
                 Some(w) => painter
-                    .paint(w, k, picture, &info.format, full, size, sink.size)
+                    .start(w, k, picture, &info.format, full, size, sink.size)
                     .map_err(Fail::Output)?,
-                None => cut_out(&f.bytes, &info.format, size, sink.size),
-            };
-            if send.send(g).is_err() {
+                None => painter.pass(cut_out(&f.bytes, &info.format, size, sink.size)),
+            }
+            // One frame stays on the way.
+            if painter.waiting() > 1 && send.send(painter.finish().map_err(Fail::Output)?).is_err()
+            {
                 // The writer has failed and tells why.
                 break;
             }
@@ -977,6 +979,7 @@ fn render(
             i += 1;
             say("rendered frames", i, n);
         }
+        while painter.waiting() > 0 && send.send(painter.finish().map_err(Fail::Output)?).is_ok() {}
         drop(send);
         let w = writer.join().unwrap().map_err(Fail::Output)?;
         if i != n {
