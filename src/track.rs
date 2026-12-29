@@ -19,7 +19,7 @@ const MIN_LEN: usize = 6;
 
 type P2 = Vector2<f32>;
 
-struct Level {
+pub(crate) struct Level {
     w: usize,
     h: usize,
     g: Vec<f32>,
@@ -101,8 +101,9 @@ fn half(w: usize, h: usize, g: &[f32]) -> (usize, usize, Vec<f32>) {
     (nw, nh, o)
 }
 
-fn pyramid(w: usize, h: usize, g: &[u8]) -> Vec<Level> {
-    let mut cur = (w, h, g.iter().map(|&x| x as f32).collect::<Vec<_>>());
+/// At most `levels` pictures, each half as large as the one before.
+pub(crate) fn pyramid(w: usize, h: usize, g: Vec<f32>, levels: usize) -> Vec<Level> {
+    let mut cur = (w, h, g);
     let mut out = Vec::new();
     loop {
         let next = half(cur.0, cur.1, &cur.2);
@@ -112,7 +113,7 @@ fn pyramid(w: usize, h: usize, g: &[u8]) -> Vec<Level> {
             h: cur.1,
             g: cur.2,
         });
-        if out.len() == LEVELS || (out.len() > COARSE && small) {
+        if out.len() == levels || (out.len() > COARSE && small) {
             return out;
         }
         cur = next;
@@ -189,7 +190,8 @@ fn lk(a: &[Level], b: &[Level], p: P2, guess: P2, hi: usize, lo: usize) -> Optio
     Some(q)
 }
 
-fn follow(a: &[Level], b: &[Level], p: P2) -> Option<P2> {
+/// Position in `b` and the forward-backward error.
+pub(crate) fn follow(a: &[Level], b: &[Level], p: P2) -> Option<(P2, f32)> {
     let pass = |guess: P2, hi: usize, lo: usize| {
         let q = lk(a, b, p, guess, hi, lo)?;
         let back = lk(b, a, q, q + (p - guess), hi, lo)?;
@@ -205,7 +207,7 @@ fn follow(a: &[Level], b: &[Level], p: P2) -> Option<P2> {
             (q, err) = (n, fb);
         }
     }
-    Some(q)
+    Some((q, err))
 }
 
 /// Corners at the coarse level, away from `taken`; full-resolution px.
@@ -303,7 +305,8 @@ impl Tracker {
     }
 
     pub fn push(&mut self, gray: &[u8]) {
-        let cur = pyramid(self.w, self.h, gray);
+        let gray = gray.iter().map(|&x| x as f32).collect();
+        let cur = pyramid(self.w, self.h, gray, LEVELS);
         let small = cur[cur.len() - 1].g.clone();
         let before = self.live.len().max(1) as f32;
         if !self.prev.is_empty() {
@@ -318,7 +321,7 @@ impl Tracker {
                     .map(|c| {
                         sc.spawn(move || {
                             c.iter()
-                                .filter_map(|&(j, p)| Some((j, follow(a, b, p)?)))
+                                .filter_map(|&(j, p)| Some((j, follow(a, b, p)?.0)))
                                 .filter(|(_, q)| q.x > MARGIN && q.y > MARGIN && q.x < w && q.y < h)
                                 .collect::<Vec<_>>()
                         })

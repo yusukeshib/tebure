@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use tebure::blur::{Colour, Repair, sequence};
+use tebure::gpu::Gpu;
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
 use tebure::video::{Codec, Format, Info, Reader, Sink, Span, Writer, probe};
 use tebure::warp::{Options, Stabilize, Warp};
@@ -68,6 +70,8 @@ enum Command {
         #[command(flatten)]
         look: Look,
         #[command(flatten)]
+        blur: Blur,
+        #[command(flatten)]
         encode: Encode,
         #[command(flatten)]
         out: Out,
@@ -98,6 +102,8 @@ enum Command {
         motion: PathBuf,
         #[command(flatten)]
         look: Look,
+        #[command(flatten)]
+        blur: Blur,
         #[command(flatten)]
         encode: Encode,
         #[command(flatten)]
@@ -250,6 +256,23 @@ struct Look {
     warp: Method,
 }
 
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum BlurLook {
+    /// Leave the frames as they were exposed
+    Keep,
+    /// Replace the blur of the shake by that of the steady camera; the blur of
+    /// a pan and of moving things stays. Needs a graphics processor and takes
+    /// about a second per frame
+    Repair,
+}
+
+#[derive(Args)]
+struct Blur {
+    /// What to do with the blur that the shake left in the frames
+    #[arg(long, value_enum, default_value = "keep")]
+    motion_blur: BlurLook,
+}
+
 #[derive(Args)]
 struct Encode {
     /// Video codec; prores needs .mov or .mkv
@@ -383,9 +406,10 @@ fn main() -> ExitCode {
             part,
             hints,
             look,
+            blur,
             encode,
             out,
-        } => correct(&input, &part, &hints, &look, &encode, &out),
+        } => correct(&input, &part, &hints, &look, &blur, &encode, &out),
         Command::Analyze {
             input,
             part,
@@ -396,9 +420,10 @@ fn main() -> ExitCode {
             input,
             motion,
             look,
+            blur,
             encode,
             out,
-        } => only_render(&input, &motion, &look, &encode, &out),
+        } => only_render(&input, &motion, &look, &blur, &encode, &out),
         Command::Preview {
             input,
             motion,
@@ -473,6 +498,17 @@ fn check_look(l: &Look) {
     if l.lock_at.is_some() && l.stabilize != Mode::Lock {
         conflict("--lock-at needs --stabilize lock");
     }
+}
+
+/// The graphics processor, when it is needed; missing it is known before any work.
+fn check_blur(b: &Blur, l: &Look) -> Option<Gpu> {
+    if b.motion_blur == BlurLook::Keep {
+        return None;
+    }
+    if l.stabilize == Mode::Off {
+        usage("--motion-blur repair needs --stabilize smooth or lock");
+    }
+    Some(Gpu::new().unwrap_or_else(|e| usage(format!("--motion-blur repair: {e}"))))
 }
 
 fn check_encode(e: &Encode, out: &Path) {
@@ -769,11 +805,60 @@ fn full_range(info: &Info) -> bool {
     info.range.as_deref() == Some("pc") || info.format.name.starts_with("yuvj")
 }
 
+/// Exposure of every frame as a share of the frame time.
+fn exposures(
+    input: &Path,
+    info: &Info,
+    m: &MotionFile,
+    plan: &Plan,
+    repair: &mut Repair,
+    colour: &Colour,
+) -> Res<Vec<f64>> {
+    let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref()) else {
+        return Ok(vec![0.0; m.times.len()]);
+    };
+    let size = (q.width.div_ceil(2), q.height.div_ceil(2));
+    let name = if full_range(info) {
+        "yuvj420p"
+    } else {
+        "yuv420p"
+    };
+    let format = Format::holding(name).unwrap();
+    let colour = colour.stored_as(&format, size);
+    let mut r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
+    let say = progress();
+    let n = m.times.len();
+    let mut evidence = Vec::new();
+    let mut last: Option<Vec<u8>> = None;
+    while let Some(f) = r.frame().map_err(Fail::Input)? {
+        let i = evidence.len();
+        if i == n {
+            break;
+        }
+        let (warp, k) = plan.at(m, i);
+        evidence.push(match (warp, &last) {
+            (Some(w), Some(l)) if k > 0 => repair
+                .compare(w, i, k, [l, &f], &colour)
+                .map_err(Fail::Output)?,
+            _ => None,
+        });
+        last = Some(f);
+        say("measured frames", i + 1, n);
+    }
+    evidence.resize(n, None);
+    Ok(m.shots
+        .iter()
+        .flat_map(|s| sequence(&evidence[s.first..s.first + s.frames]))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render(
     input: &Path,
     info: &Info,
     m: &MotionFile,
     look: &Look,
+    gpu: Option<Gpu>,
     e: &Encode,
     out: &Out,
 ) -> Res<Value> {
@@ -781,24 +866,52 @@ fn render(
     let plan = plan(m, info, look, sink.size)?;
     let file = Pending::new(&out.output);
     let size = (info.width, info.height);
+    let full = full_range(info);
+    let mut exposure = Vec::new();
+    let mut repair = None;
+    if let Some(gpu) = gpu
+        && let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref())
+    {
+        let colour = Colour::of(info, full);
+        let mut r = Repair::new(gpu, (q.width, q.height), colour.clone());
+        exposure = exposures(input, info, m, &plan, &mut r, &colour)?;
+        repair = Some(r);
+    }
     let mut r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
     let mut w = sink.create(&file.temp, &m.times).map_err(Fail::Output)?;
     let say = progress();
     let n = m.times.len();
-    let full = full_range(info);
-    let mut i = 0;
-    while let Some(f) = r.frame().map_err(Fail::Input)? {
+    let (mut i, mut repaired) = (0, 0);
+    let mut before: Option<Vec<u8>> = None;
+    let mut now = r.frame().map_err(Fail::Input)?;
+    while let Some(mut f) = now {
         if i == n {
             return Err(Fail::Input(
                 "the video has more frames than were analyzed".into(),
             ));
         }
         let (warp, k) = plan.at(m, i);
+        let after = r.frame().map_err(Fail::Input)?;
+        let mut kept = None;
+        if let (Some(q), Some(w)) = (&mut repair, warp) {
+            let near = [
+                before.as_deref().filter(|_| k > 0),
+                Some(&f[..]),
+                after.as_deref().filter(|_| k + 1 < w.frames()),
+            ];
+            let e = [i.saturating_sub(1), i, (i + 1).min(n - 1)].map(|j| exposure[j]);
+            if let Some(g) = q.frame(w, i, k, near, e).map_err(Fail::Output)? {
+                kept = Some(std::mem::replace(&mut f, g));
+                repaired += 1;
+            }
+        }
         let g = match warp {
             Some(w) => w.render(k, &f, &info.format, full, size, sink.size),
             None => cut_out(&f, &info.format, size, sink.size),
         };
         w.write(&g).map_err(Fail::Output)?;
+        before = Some(kept.unwrap_or(f));
+        now = after;
         i += 1;
         say("rendered frames", i, n);
     }
@@ -827,10 +940,20 @@ fn render(
         "shots": estimates(m, info),
         "notes": notes,
     });
+    if repair.is_some() {
+        v["motion_blur"] = json!({
+            "repaired_frames": repaired,
+            // Share of the frame time.
+            "exposure_mean": round(exposure.iter().sum::<f64>() / n.max(1) as f64),
+        });
+    }
     if let Some(p) = &e.report {
         v["report"] = json!(p);
         let mut full = v.clone();
         full["frame_values"] = plan.frames(m);
+        for (i, e) in exposure.iter().enumerate() {
+            full["frame_values"][i]["exposure"] = round(*e).into();
+        }
         Pending::json(p, &full)?;
     }
     file.keep()?;
@@ -865,6 +988,7 @@ fn correct(
     part: &Part,
     hints: &HintArgs,
     look: &Look,
+    blur: &Blur,
     e: &Encode,
     out: &Out,
 ) -> Res<Value> {
@@ -873,10 +997,11 @@ fn correct(
     let mut outs = vec![out.output.as_path()];
     outs.extend(e.report.as_deref());
     check_paths(&[input], &outs, out.overwrite);
+    let gpu = check_blur(blur, look);
     let info = read_info(input)?;
     trial(input, &info, e, out)?;
     let m = run_analysis(input, &info, part, hints)?;
-    render(input, &info, &m, look, e, out)
+    render(input, &info, &m, look, gpu, e, out)
 }
 
 fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<()> {
@@ -901,16 +1026,24 @@ fn only_analyze(input: &Path, part: &Part, hints: &HintArgs, out: &Out) -> Res<V
     }))
 }
 
-fn only_render(input: &Path, motion: &Path, look: &Look, e: &Encode, out: &Out) -> Res<Value> {
+fn only_render(
+    input: &Path,
+    motion: &Path,
+    look: &Look,
+    blur: &Blur,
+    e: &Encode,
+    out: &Out,
+) -> Res<Value> {
     check_look(look);
     check_encode(e, &out.output);
     let mut outs = vec![out.output.as_path()];
     outs.extend(e.report.as_deref());
     check_paths(&[input, motion], &outs, out.overwrite);
     let info = read_info(input)?;
+    let gpu = check_blur(blur, look);
     let m = read_motion(motion, input, &info)?;
     trial(input, &info, e, out)?;
-    render(input, &info, &m, look, e, out)
+    render(input, &info, &m, look, gpu, e, out)
 }
 
 /// Frames in the sheet of a .png preview.

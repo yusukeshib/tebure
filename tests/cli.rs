@@ -66,10 +66,14 @@ fn texture(x: f64, y: f64, seed: f64) -> f64 {
 
 /// Shaky view of a distant wall: gray frames of a rotating 60 degree camera.
 fn shaky(frames: usize, scene: impl Fn(usize) -> f64) -> Vec<Vec<u8>> {
+    shaky_at((0..frames).map(|i| i as f64), scene)
+}
+
+fn shaky_at(times: impl Iterator<Item = f64>, scene: impl Fn(usize) -> f64) -> Vec<Vec<u8>> {
     let f = 554.0;
-    (0..frames)
-        .map(|i| {
-            let t = i as f64;
+    times
+        .map(|t| {
+            let i = t as usize;
             let yaw = 0.012 * (0.9 * t).sin() + 0.008 * (2.1 * t).cos();
             let pitch = 0.010 * (1.3 * t).cos() + 0.006 * (0.7 * t).sin();
             (0..W * H)
@@ -104,6 +108,17 @@ fn encode(path: &str, frames: &[Vec<u8>], args: &[&str]) {
     }
     drop(i);
     assert!(c.wait().unwrap().success());
+}
+
+/// Middle pixels with their neighbours to the right: strength of the edges.
+fn edges(path: &str) -> f64 {
+    let o = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", path, "-vf", "crop=iw/2:ih/2"])
+        .args(["-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    let d = |w: &[u8]| (w[0] as f64 - w[1] as f64).powi(2);
+    o.stdout.windows(2).map(d).sum::<f64>() / o.stdout.len() as f64
 }
 
 const H264: [&str; 6] = ["-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"];
@@ -432,4 +447,50 @@ fn each_shot_is_corrected_on_its_own() {
         (&shots[0]["frames"], &shots[1]["frames"]),
         (&27.into(), &33.into())
     );
+}
+
+#[test]
+fn motion_blur_repair_sharpens_shaken_frames_only_when_asked() {
+    let d = Dir::new("blur");
+    let (a, m) = (d.at("in.mp4"), d.at("m.json"));
+    // Each frame is the mean of 8 moments over 80% of the frame time.
+    let moments = (0..40 * 8).map(|k| (k / 8) as f64 + 0.8 * ((k % 8) as f64 + 0.5) / 8.0);
+    let frames: Vec<Vec<u8>> = shaky_at(moments, |_| 0.0)
+        .chunks(8)
+        .map(|c| {
+            let mean = |k: usize| {
+                let light = |f: &Vec<u8>| (f[k] as f64 / 255.0).powf(2.2);
+                (c.iter().map(light).sum::<f64>() / 8.0).powf(1.0 / 2.2)
+            };
+            (0..W * H).map(|k| (255.0 * mean(k)) as u8).collect()
+        })
+        .collect();
+    encode(&a, &frames, &H264);
+    assert!(tebure(&["analyze", &a, "--output", &m]).status.success());
+    let render = |out: &str, more: &[&str]| {
+        let base = ["render", &a, "--motion", &m, "--stabilize", "lock"];
+        tebure(&[&base[..], &["--output", out], more].concat())
+    };
+    let (plain, kept, fixed) = (d.at("plain.mp4"), d.at("kept.mp4"), d.at("fixed.mp4"));
+    assert!(render(&plain, &[]).status.success());
+    assert!(render(&kept, &["--motion-blur", "keep"]).status.success());
+    assert_eq!(
+        std::fs::read(&plain).unwrap(),
+        std::fs::read(&kept).unwrap()
+    );
+    let out = render(&fixed, &["--motion-blur", "repair"]);
+    let v = json(&out);
+    if out.status.code() == Some(2) {
+        // A machine without a graphics processor says so before any work.
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("graphics processor"), "{message}");
+        assert!(!Path::new(&fixed).exists());
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["frames"], 40);
+    let e = v["motion_blur"]["exposure_mean"].as_f64().unwrap();
+    assert!((0.65..=0.95).contains(&e), "{e}");
+    let (before, after) = (edges(&kept), edges(&fixed));
+    assert!(after > 1.15 * before, "{before} -> {after}");
 }
