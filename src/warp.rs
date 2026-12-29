@@ -502,22 +502,27 @@ impl Warp {
 
     /// Source positions of output positions, both in analysis px.
     fn map(&self, i: usize, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
+        self.seen(i, i as f64, strength, zoom, at)
+    }
+
+    /// Where the scene at output positions of frame `i` is in the source at the
+    /// frame time `when`.
+    fn seen(&self, i: usize, when: f64, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
+        let k = (when.round() as usize).min(self.frames() - 1);
         match &self.other {
-            Some((o, share)) if share[i] > 0.0 => {
+            Some((o, share)) if share[i].max(share[k]) > 0.0 => {
+                let share = share[i].max(share[k]);
                 let (a, b) = (
-                    self.own(i, strength, zoom, at),
-                    o.own(i, strength, zoom, at),
+                    self.own(i, when, strength, zoom, at),
+                    o.own(i, when, strength, zoom, at),
                 );
-                a.iter()
-                    .zip(b)
-                    .map(|(a, b)| a + (b - a) * share[i])
-                    .collect()
+                a.iter().zip(b).map(|(a, b)| a + (b - a) * share).collect()
             }
-            _ => self.own(i, strength, zoom, at),
+            _ => self.own(i, when, strength, zoom, at),
         }
     }
 
-    fn own(&self, i: usize, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
+    fn own(&self, i: usize, when: f64, strength: f64, zoom: f64, at: &[P2]) -> Vec<P2> {
         let (rv, cv, cw) = self.virtual_pose(i, strength);
         let mut lens = self.out_lens;
         lens.f *= zoom;
@@ -525,7 +530,8 @@ impl Warp {
         // The rest of the way to the wanted position, at average depth only: that
         // steadies the picture without bending it.
         let rest = (cv - cw) * near.average;
-        let readout = self.m.readout * self.m.support[i];
+        let readout =
+            self.m.readout * self.m.support[(when.round() as usize).min(self.frames() - 1)];
         let h = self.m.height as f64;
         at.iter()
             .map(|q| {
@@ -534,7 +540,7 @@ impl Warp {
                 let mut y = q.y;
                 let mut out = *q;
                 for _ in 0..5 {
-                    let u = i as f64 + readout * (y / h - 0.5);
+                    let u = when + readout * (y / h - 0.5);
                     let (r, c) = pose(&self.seg, &self.r, &self.c, u);
                     out = self
                         .m
@@ -549,6 +555,11 @@ impl Warp {
                 out
             })
             .collect()
+    }
+
+    /// [`Self::map`] of frame `i` for the source at another time.
+    fn across(&self, i: usize, when: f64, at: &[P2]) -> Vec<P2> {
+        self.seen(i, when, self.strength[i], self.zoom[i], at)
     }
 
     fn border(&self, n: usize) -> Vec<P2> {
@@ -775,6 +786,197 @@ impl Warp {
             });
         }
         out
+    }
+}
+
+/// Times within a frame at which [`Paths`] are given, evenly from half a frame
+/// before its middle to half a frame after it.
+pub const NODES: usize = 9;
+
+/// How the picture moves while a frame is exposed: displacements in analysis px
+/// at the source positions of a grid of [`CELL`] px.
+pub struct Paths {
+    pub grid: (usize, usize),
+    /// Where the scene seen at a position at each time is at the frame's middle.
+    pub real: Vec<Vec<P2>>,
+    /// The same for the camera of the output.
+    pub wanted: Vec<Vec<P2>>,
+    /// Where the scene is in the frames before and after.
+    pub near: [Option<Vec<P2>>; 2],
+}
+
+impl Paths {
+    pub const CELL: f64 = CELL;
+
+    /// Length of the blur for an exposure given as a share of the frame time.
+    pub fn length(&self, exposure: f64) -> f64 {
+        spread(exposure, 0.5, &|k, j| self.real[k][j], self.real[0].len())
+    }
+
+    /// Real and wanted length of the blur at every place of the grid.
+    pub fn lengths(&self, exposure: f64) -> Vec<(f64, f64)> {
+        let of = |v: &[Vec<P2>], j: usize| moved(exposure, &|k| v[k][j]);
+        (0..self.real[0].len())
+            .map(|j| (of(&self.real, j), of(&self.wanted, j)))
+            .collect()
+    }
+
+    /// Length by which the wanted blur differs from the real one.
+    pub fn wrong(&self, exposure: f64) -> f64 {
+        let d = |k: usize, j: usize| self.wanted[k][j] - self.real[k][j];
+        spread(exposure, 0.9, &d, self.real[0].len())
+    }
+}
+
+/// Movement during the exposure `e` along nodes `d`.
+fn moved(e: f64, d: &dyn Fn(usize) -> P2) -> f64 {
+    let at = |t: f64| {
+        let z = (t + 0.5) * (NODES - 1) as f64;
+        let k = (z as usize).min(NODES - 2);
+        d(k) + (d(k + 1) - d(k)) * (z - k as f64)
+    };
+    (at(e / 2.0) - at(-e / 2.0)).norm()
+}
+
+/// Quantile over the grid of the movement during the exposure.
+fn spread(e: f64, share: f64, d: &dyn Fn(usize, usize) -> P2, n: usize) -> f64 {
+    let mut v: Vec<f64> = (0..n).map(|j| moved(e, &|k| d(k, j))).collect();
+    v.sort_by(f64::total_cmp);
+    v[(n as f64 * share) as usize]
+}
+
+/// Values on a grid of [`CELL`] px that starts at `-margin` cells.
+struct Grid<'a> {
+    size: (usize, usize),
+    margin: usize,
+    v: &'a [P2],
+}
+
+impl Grid<'_> {
+    fn points(size: (usize, usize), margin: usize) -> Vec<P2> {
+        let at = |k: usize| k as f64 - margin as f64;
+        (0..size.0 * size.1)
+            .map(|k| P2::new(at(k % size.0), at(k / size.0)) * CELL)
+            .collect()
+    }
+
+    fn at(&self, p: &P2) -> P2 {
+        let (w, h) = self.size;
+        let side = |x: f64, n: usize| {
+            let x = (x / CELL + self.margin as f64).clamp(0.0, (n - 1) as f64);
+            let k = (x as usize).min(n - 2);
+            (k, x - k as f64)
+        };
+        let ((x, fx), (y, fy)) = (side(p.x, w), side(p.y, h));
+        let k = y * w + x;
+        let v = self.v;
+        (v[k] * (1.0 - fx) + v[k + 1] * fx) * (1.0 - fy)
+            + (v[k + w] * (1.0 - fx) + v[k + w + 1] * fx) * fy
+    }
+
+    /// Where the grid takes the value `s`.
+    fn inverse(&self, s: &P2, zoom: f64) -> P2 {
+        let mut q = *s;
+        for _ in 0..25 {
+            let d = s - self.at(&q);
+            q += d / zoom;
+            if d.norm() < 1e-3 {
+                break;
+            }
+        }
+        q
+    }
+}
+
+impl Warp {
+    /// Movement of the picture during frame `i`.
+    pub fn paths(&self, i: usize) -> Paths {
+        const MARGIN: usize = 10;
+        // No blur is this long; far outside the picture the lens model may fail.
+        const FAR: f64 = 400.0;
+        let size = (
+            (self.m.width as f64 / CELL).ceil() as usize + 1,
+            (self.m.height as f64 / CELL).ceil() as usize + 1,
+        );
+        let wide = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
+        let (at, around) = (Grid::points(size, 0), Grid::points(wide, MARGIN));
+        let time = |k: usize| k as f64 / (NODES - 1) as f64 - 0.5;
+        let tidy = |d: P2| {
+            let n = d.norm();
+            if !n.is_finite() {
+                P2::zeros()
+            } else {
+                d * (FAR / n.max(FAR))
+            }
+        };
+        let each = |n: usize, f: &(dyn Fn(usize) -> Vec<P2> + Sync)| -> Vec<Vec<P2>> {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..n).map(|k| sc.spawn(move || f(k))).collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        // The scene of the output frame in the source at every time.
+        let views = each(NODES, &|k| self.across(i, i as f64 + time(k), &around));
+        let grid = |v| Grid {
+            size: wide,
+            margin: MARGIN,
+            v,
+        };
+        let view = grid(&views[NODES / 2]);
+        let real = each(NODES, &|k| {
+            let v = grid(&views[k]);
+            at.iter()
+                .map(|s| tidy(view.at(&v.inverse(s, self.zoom[i])) - s))
+                .collect()
+        });
+        let q: Vec<P2> = at.iter().map(|s| view.inverse(s, self.zoom[i])).collect();
+        let last = self.frames() - 1;
+        let wanted = each(NODES, &|k| {
+            let t = time(k);
+            // The steady camera moves on during the exposure.
+            let j = if t < 0.0 {
+                i.saturating_sub(1)
+            } else {
+                (i + 1).min(last)
+            };
+            let (a, b) = (
+                self.across(i, i as f64 + t, &q),
+                self.across(j, i as f64 + t, &q),
+            );
+            let real = Grid {
+                size,
+                margin: 0,
+                v: &real[k],
+            };
+            a.iter()
+                .zip(&b)
+                .zip(&at)
+                .map(|((a, b), s)| {
+                    let g = a + (b - a) * t.abs();
+                    tidy(g + real.at(&g) - s)
+                })
+                .collect()
+        });
+        let near = |j: Option<usize>| {
+            let v = self.across(i, j.filter(|j| *j <= last)? as f64, &q);
+            Some(v.iter().zip(&at).map(|(v, s)| tidy(v - s)).collect())
+        };
+        Paths {
+            grid: size,
+            real,
+            wanted,
+            near: [near(i.checked_sub(1)), near(Some(i + 1))],
+        }
+    }
+
+    /// Trust in the motion estimate of a frame, 0 to 1.
+    pub fn support(&self, i: usize) -> f64 {
+        self.m.support[i]
+    }
+
+    /// Size of the analysed picture.
+    pub fn size(&self) -> (usize, usize) {
+        (self.m.width, self.m.height)
     }
 }
 

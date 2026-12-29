@@ -38,6 +38,7 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 |---|---|
 | `--stabilize smooth\|lock\|off` | smooth the movement, hold still, or leave it |
 | `--lens keep\|rectilinear` | keep the look of the lens, or straighten lines |
+| `--motion-blur keep\|repair` | leave the blur of the shake in the frames, or repair it (needs a GPU) |
 | `--smoothness`, `--lock-at` | smoothing time, or the moment to hold |
 | `--max-crop`, `--border crop\|black`, `--zoom fixed\|dynamic` | how much picture to give up |
 | `--start`, `--duration`, `--size`, `--codec`, `--quality`, `--audio` | part and format of the output |
@@ -59,7 +60,14 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
 
 ## Limits
 
-- Motion blur stays in the picture.
+- The blur of the shake stays in the frames unless you pass `--motion-blur repair`.
+  That replaces it by the blur a steady camera would have recorded, so the blur of
+  a pan and of moving things stays; a frame taken while the hand happened to stand
+  still during a pan becomes softer. Very long blur is only partly repaired and
+  can look painted, and there is no check of the result: compare before you keep
+  it. It works at up to 1920 px, and detail finer than that is not restored.
+- `--motion-blur repair` runs on Metal or Vulkan. The Linux binaries of
+  the releases page are static and cannot load Vulkan; use `cargo install` there.
 - Violent shake, such as walking with a long lens at night, is reduced but not
   removed.
 - Analysis takes about three times the length of the video on an M5 Max that is

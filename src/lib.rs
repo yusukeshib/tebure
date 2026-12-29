@@ -1,4 +1,6 @@
 //! Video stabilization without a camera profile.
+pub mod blur;
+pub mod gpu;
 pub mod lens;
 pub mod motion;
 pub mod so3;
