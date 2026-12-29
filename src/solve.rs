@@ -6,6 +6,8 @@
 use crate::lens::Lens;
 use crate::so3::{M3, V3, exp, jr, jr_inv, log, skew};
 use nalgebra::{Matrix3x2, SMatrix, Vector2};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 /// Longer tracks are split: this bounds the matrix band and tracker drift.
 const MAX_SPAN: usize = 90;
@@ -20,6 +22,8 @@ const FINE: f64 = 1e-5;
 pub const FIRM: f64 = 1.01;
 /// lens (ln f, k1, k2) and readout
 const GLOBALS: usize = 4;
+/// The columns right of the poses: globals and the right side of the system.
+const RIGHT: usize = GLOBALS + 1;
 
 #[derive(Clone, Copy)]
 pub struct Obs {
@@ -162,8 +166,19 @@ impl State {
         segments(&self.r)
     }
 
+    /// Reprojection error alone.
+    fn error(&self, seg: &[Segment], j: usize, o: &Obs, height: f64) -> Vector2<f64> {
+        let n = self.r.len();
+        let u = o.frame as f64 + self.readout * (o.p.y / height - 0.5);
+        let (r, c) = pose(seg, &self.r, &self.c, u.clamp(0.0, (n - 1) as f64));
+        let pt = &self.pts[j];
+        let ray = r.tr_mul(&(pt.dir - (c - pt.anchor) * pt.lr.exp()));
+        self.lens.point(&ray) - o.p
+    }
+
+    /// Reprojection error with its derivatives.
     #[allow(clippy::needless_range_loop)]
-    fn eval(&self, seg: &[Segment], j: usize, o: &Obs, height: f64, full: bool) -> Jac {
+    fn eval(&self, seg: &[Segment], j: usize, o: &Obs, height: f64) -> Jac {
         let n = self.r.len();
         let row = o.p.y / height - 0.5;
         let free = o.frame as f64 + self.readout * row;
@@ -187,12 +202,10 @@ impl State {
             glob: SMatrix::zeros(),
             pt: SMatrix::zeros(),
         };
-        if !full {
-            return out;
-        }
         let d_rot = pr.d_ray * skew(&ray);
         let d_psi = d_rot * jr(&psi);
-        let d_c = -(pr.d_ray * rt) * rho;
+        let m = pr.d_ray * rt;
+        let d_c = -m * rho;
         let mut base = d_rot * e.transpose();
         for o in 0..4 {
             if o != 1 {
@@ -211,7 +224,6 @@ impl State {
         if u == free {
             out.glob.set_column(3, &((d_psi * dpsi + d_c * dc) * row));
         }
-        let m = pr.d_ray * rt;
         out.pt
             .fixed_view_mut::<2, 2>(0, 0)
             .copy_from(&(m * basis(&pt.dir)));
@@ -256,16 +268,252 @@ impl State {
     }
 }
 
-/// Symmetric band matrix (lower part, row-major) with a dense border.
-struct System {
-    n: usize,
-    w: usize,
-    band: Vec<f64>,
-    border: Vec<[f64; GLOBALS]>,
-    corner: SMatrix<f64, GLOBALS, GLOBALS>,
-    rhs: Vec<f64>,
-    rhs_g: SMatrix<f64, GLOBALS, 1>,
-    diag: Vec<f64>,
+fn threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |x| x.get())
+        .min(8)
+}
+
+/// Results of `f(t)` for every thread `t`.
+fn spread<T: Send>(f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    std::thread::scope(|sc| {
+        let f = &f;
+        let hs: Vec<_> = (1..threads()).map(|t| sc.spawn(move || f(t))).collect();
+        let mut out = vec![f(0)];
+        out.extend(hs.into_iter().map(|h| h.join().unwrap()));
+        out
+    })
+}
+
+// The matrix unit of Apple processors, several times faster than `matrixmultiply`
+// and only reachable through this library, which every Mac has.
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn cblas_dgemm(
+        order: i32,
+        ta: i32,
+        tb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f64,
+        a: *const f64,
+        la: i32,
+        b: *const f64,
+        lb: i32,
+        beta: f64,
+        c: *mut f64,
+        lc: i32,
+    );
+}
+
+/// A dense matrix in a slice, with the distances between rows and columns.
+type View<'a> = (&'a [f64], usize, usize);
+
+/// `c -= a * b` for `m` x `k` times `k` x `n`; `c` has rows `stride` apart.
+fn subtract(c: &mut [f64], stride: usize, (m, k, n): (usize, usize, usize), a: View, b: View) {
+    if m == 0 || k == 0 || n == 0 {
+        return;
+    }
+    let last = |i, j, (rows, cols)| (i - 1) * rows + (j - 1) * cols;
+    assert!(n <= stride && last(m, n, (stride, 1)) < c.len());
+    assert!(last(m, k, (a.1, a.2)) < a.0.len() && last(k, n, (b.1, b.2)) < b.0.len());
+    #[cfg(target_os = "macos")]
+    // SAFETY: the last entries are inside the slices, and those of `c` differ.
+    unsafe {
+        let order = |(_, rows, cols): View| if cols == 1 { (111, rows) } else { (112, cols) };
+        let ((ta, la), (tb, lb)) = (order(a), order(b));
+        cblas_dgemm(
+            101,
+            ta,
+            tb,
+            m as i32,
+            n as i32,
+            k as i32,
+            -1.0,
+            a.0.as_ptr(),
+            la as i32,
+            b.0.as_ptr(),
+            lb as i32,
+            1.0,
+            c.as_mut_ptr(),
+            stride as i32,
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the last entries are inside the slices, and those of `c` differ.
+    unsafe {
+        matrixmultiply::dgemm(
+            m,
+            k,
+            n,
+            -1.0,
+            a.0.as_ptr(),
+            a.1 as isize,
+            a.2 as isize,
+            b.0.as_ptr(),
+            b.1 as isize,
+            b.2 as isize,
+            1.0,
+            c.as_mut_ptr(),
+            stride as isize,
+            1,
+        );
+    }
+}
+
+/// Rows of the matrix are handled in blocks of this size: 8 frames, or 16
+/// without translation.
+const B: usize = 48;
+
+/// One block of rows of a symmetric matrix, lower part. Few tracks are long, so
+/// every block starts at a column of its own.
+struct Rows {
+    /// First column, a multiple of `B`.
+    lo: usize,
+    width: usize,
+    a: Vec<f64>,
+    right: Vec<[f64; RIGHT]>,
+}
+
+impl Rows {
+    /// Turn block `i` into its part of the Cholesky factor and solve for the
+    /// right columns. Waits for the blocks above; `None` if one of them failed.
+    fn factor(mut self, i: usize, above: &[OnceLock<Option<Rows>>]) -> Option<Rows> {
+        let (lo, width, m) = (self.lo, self.width, self.right.len());
+        // What the blocks above take from the last square, column by column.
+        let mut own = [[0.0; B]; B];
+        for (j, up) in above.iter().enumerate().take(i).skip(lo / B) {
+            let up = up.wait().as_ref()?;
+            let (at, from) = (j * B, lo.max(up.lo));
+            // A transposed copy of this square: whole columns at once are faster.
+            let mut x = [[0.0; B]; B];
+            for (r, row) in self.a.chunks_exact(width).enumerate() {
+                for (x, v) in x.iter_mut().zip(&row[at - lo..]) {
+                    x[r] = *v;
+                }
+            }
+            subtract(
+                x.as_flattened_mut(),
+                B,
+                (B, at - from, m),
+                (&up.a[from - up.lo..], up.width, 1),
+                (&self.a[from - lo..], 1, width),
+            );
+            for c in 0..B {
+                let (done, rest) = x.split_at_mut(c);
+                let l = &up.a[c * up.width + at - up.lo..][..=c];
+                for (d, l) in done.iter().zip(l) {
+                    for (x, d) in rest[0].iter_mut().zip(d) {
+                        *x -= l * d;
+                    }
+                }
+                for x in &mut rest[0] {
+                    *x /= l[c];
+                }
+            }
+            for (r, row) in self.a.chunks_exact_mut(width).enumerate() {
+                for (x, v) in x.iter().zip(&mut row[at - lo..]) {
+                    *v = x[r];
+                }
+            }
+            let flat = x.as_flattened();
+            subtract(
+                own.as_flattened_mut(),
+                B,
+                (m, B, m),
+                (flat, 1, B),
+                (flat, B, 1),
+            );
+            for (x, up) in x.iter().zip(&up.right) {
+                for (y, x) in self.right.iter_mut().zip(x) {
+                    for (y, up) in y.iter_mut().zip(up) {
+                        *y -= x * up;
+                    }
+                }
+            }
+        }
+        // The last square itself, also column by column.
+        let at = i * B - lo;
+        for c in 0..m {
+            let (done, rest) = own.split_at_mut(c);
+            let cur = &mut rest[0];
+            for (r, x) in cur.iter_mut().enumerate().take(m).skip(c) {
+                *x += self.a[r * width + at + c];
+            }
+            for d in done.iter() {
+                let l = d[c];
+                for (x, d) in cur.iter_mut().zip(d) {
+                    *x -= l * d;
+                }
+            }
+            if cur[c].is_nan() || cur[c] <= 0.0 {
+                return None;
+            }
+            let root = cur[c].sqrt();
+            for x in cur.iter_mut() {
+                *x /= root;
+            }
+            for r in c..m {
+                self.a[r * width + at + c] = cur[r];
+            }
+            let y = self.right[c].map(|y| y / root);
+            self.right[c] = y;
+            for (right, l) in self.right.iter_mut().zip(cur.iter()).skip(c + 1) {
+                for (r, y) in right.iter_mut().zip(&y) {
+                    *r -= l * y;
+                }
+            }
+        }
+        Some(self)
+    }
+}
+
+/// A track without its point: its part of the reduced system is `h - z * z'`.
+struct Reduced {
+    track: usize,
+    /// First frame, and the number of pose unknowns from there on.
+    lo: usize,
+    m: usize,
+    /// Where its three rows of `m + RIGHT` columns start in [`Normal::z`].
+    z: usize,
+    /// Cholesky factor of the point block.
+    l: M3,
+}
+
+/// Normal equations of some of the tracks. A row of `h` has the entries of its
+/// frame and the three before.
+#[derive(Default)]
+struct Normal {
+    h: Vec<f64>,
+    right: Vec<[f64; RIGHT]>,
+    corner: SMatrix<f64, RIGHT, RIGHT>,
+    tracks: Vec<Reduced>,
+    z: Vec<f64>,
+}
+
+/// Memory kept from step to step: getting it from the system takes longer than
+/// some of the sums.
+struct Work {
+    /// One for every thread.
+    parts: Vec<Mutex<Normal>>,
+    free: Mutex<Vec<Vec<f64>>>,
+}
+
+impl Work {
+    fn new() -> Self {
+        Work {
+            parts: (0..threads()).map(|_| Mutex::default()).collect(),
+            free: Mutex::default(),
+        }
+    }
+    fn take(&self) -> Vec<f64> {
+        self.free.lock().unwrap().pop().unwrap_or_default()
+    }
+    fn give(&self, v: impl IntoIterator<Item = Vec<f64>>) {
+        self.free.lock().unwrap().extend(v);
+    }
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -277,183 +525,6 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
         }
     }
     s.iter().sum::<f64>() + ta.iter().zip(tb).map(|(x, y)| x * y).sum::<f64>()
-}
-
-impl System {
-    fn new(n: usize, w: usize) -> Self {
-        System {
-            n,
-            w,
-            band: vec![0.0; n * (w + 1)],
-            border: vec![[0.0; GLOBALS]; n],
-            corner: SMatrix::zeros(),
-            rhs: vec![0.0; n],
-            rhs_g: SMatrix::zeros(),
-            diag: vec![0.0; n],
-        }
-    }
-    /// Entry (i, j) with j <= i.
-    fn at(&mut self, i: usize, j: usize) -> &mut f64 {
-        &mut self.band[i * (self.w + 1) + self.w + j - i]
-    }
-    fn add(&mut self, o: &System) {
-        let z = |a: &mut [f64], b: &[f64]| a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-        z(&mut self.band, &o.band);
-        z(&mut self.rhs, &o.rhs);
-        z(&mut self.diag, &o.diag);
-        for (a, b) in self.border.iter_mut().zip(&o.border) {
-            z(a, b);
-        }
-        self.corner += o.corner;
-        self.rhs_g += o.rhs_g;
-    }
-    /// Replace the band by its Cholesky factor, block by block.
-    fn factor(&mut self) -> Option<()> {
-        const B: usize = 48;
-        let (n, w) = (self.n, self.w);
-        // Entry (i, j) is at i * w + w + j: a plain matrix with row stride w, of
-        // which only the entries in the band may be touched.
-        let at = |i: usize, j: usize| i * w + w + j;
-        let mut panel = vec![0.0; (w + 1) * B];
-        let mut square = [0.0; B * B];
-        for k in (0..n).step_by(B) {
-            let e = (k + B).min(n);
-            for i in k..e {
-                let lo = k.max(i.saturating_sub(w));
-                let (done, cur) = self.band.split_at_mut(at(i, lo));
-                for j in lo..=i {
-                    let from = lo.max(j.saturating_sub(w));
-                    let v = if j == i {
-                        cur[i - lo] - dot(&cur[from - lo..i - lo], &cur[from - lo..i - lo])
-                    } else {
-                        let row = &done[at(j, from)..=at(j, j)];
-                        (cur[j - lo] - dot(&cur[from - lo..j - lo], &row[..j - from]))
-                            / row[j - from]
-                    };
-                    cur[j - lo] = v;
-                }
-                let v = cur[i - lo];
-                if v.is_nan() || v <= 0.0 {
-                    return None;
-                }
-                cur[i - lo] = v.sqrt();
-            }
-            let end = (e + w).min(n);
-            for i in e..end {
-                let x = &mut panel[(i - e) * B..(i - e + 1) * B];
-                x.fill(0.0);
-                let lo = k.max(i.saturating_sub(w));
-                if lo >= e {
-                    continue;
-                }
-                x[lo - k..e - k].copy_from_slice(&self.band[at(i, lo)..at(i, e)]);
-                for j in lo..e {
-                    let from = lo.max(j.saturating_sub(w));
-                    let row = &self.band[at(j, from)..=at(j, j)];
-                    x[j - k] =
-                        (x[j - k] - dot(&x[from - k..j - k], &row[..j - from])) / row[j - from];
-                }
-                self.band[at(i, lo)..at(i, e)].copy_from_slice(&x[lo - k..e - k]);
-            }
-            for c in (e..end).step_by(B) {
-                let f = (c + B).min(end);
-                let right = panel[(c - e) * B..].as_ptr();
-                // SAFETY: the operands are rows c..end and c..f of `panel`. The
-                // first product fills `square`; the second one changes the
-                // entries (f..end, c..f), which are all inside the band.
-                unsafe {
-                    let b = B as isize;
-                    matrixmultiply::dgemm(
-                        f - c,
-                        B,
-                        f - c,
-                        1.0,
-                        right,
-                        b,
-                        1,
-                        right,
-                        1,
-                        b,
-                        0.0,
-                        square.as_mut_ptr(),
-                        b,
-                        1,
-                    );
-                    if f < end {
-                        assert!(at(end - 1, f - 1) < self.band.len());
-                        matrixmultiply::dgemm(
-                            end - f,
-                            B,
-                            f - c,
-                            -1.0,
-                            panel[(f - e) * B..].as_ptr(),
-                            b,
-                            1,
-                            right,
-                            1,
-                            b,
-                            1.0,
-                            self.band[at(f, c)..].as_mut_ptr(),
-                            w as isize,
-                            1,
-                        );
-                    }
-                }
-                for i in c..f {
-                    let row = &mut self.band[at(i, c)..=at(i, i)];
-                    for (x, y) in row.iter_mut().zip(&square[(i - c) * B..]) {
-                        *x -= y;
-                    }
-                }
-            }
-        }
-        Some(())
-    }
-
-    /// Solve in place; returns the steps and the inverse of the global block.
-    #[allow(clippy::type_complexity)]
-    fn solve(
-        mut self,
-    ) -> Option<(
-        Vec<f64>,
-        SMatrix<f64, GLOBALS, 1>,
-        SMatrix<f64, GLOBALS, GLOBALS>,
-    )> {
-        self.factor()?;
-        let (n, w) = (self.n, self.w);
-        let s = w + 1;
-        for i in 0..n {
-            let lo = i.saturating_sub(w);
-            let cur = &self.band[i * s..(i + 1) * s];
-            for j in lo..i {
-                let l = cur[w + j - i];
-                self.rhs[i] -= l * self.rhs[j];
-                for g in 0..GLOBALS {
-                    self.border[i][g] -= l * self.border[j][g];
-                }
-            }
-            self.rhs[i] /= cur[w];
-            for b in &mut self.border[i] {
-                *b /= cur[w];
-            }
-        }
-        for i in 0..n {
-            let b = SMatrix::<f64, GLOBALS, 1>::from_row_slice(&self.border[i]);
-            self.corner -= b * b.transpose();
-            self.rhs_g -= b * self.rhs[i];
-        }
-        let inv = self.corner.cholesky()?.inverse();
-        let xg = inv * self.rhs_g;
-        let mut x = self.rhs;
-        for i in (0..n).rev() {
-            x[i] -= (0..GLOBALS).map(|g| self.border[i][g] * xg[g]).sum::<f64>();
-            x[i] /= self.band[i * s + w];
-            for j in i.saturating_sub(w)..i {
-                x[j] -= self.band[i * s + w + j - i] * x[i];
-            }
-        }
-        Some((x, xg, inv))
-    }
 }
 
 struct Problem<'a> {
@@ -550,13 +621,18 @@ impl Problem<'_> {
     fn cost(&self, s: &State) -> f64 {
         let seg = s.segments();
         let s2 = self.scale * self.scale;
-        let mut sum = 0.0;
-        for j in self.active() {
-            for o in &self.tracks[j] {
-                sum += s2 * (s.eval(&seg, j, o, self.height, false).e.norm_squared() / s2).ln_1p();
+        let act = self.active();
+        let part = |t: usize| {
+            let mut sum = 0.0;
+            for &j in act.iter().skip(t).step_by(threads()) {
+                for o in &self.tracks[j] {
+                    sum += s2 * (s.error(&seg, j, o, self.height).norm_squared() / s2).ln_1p();
+                }
+                sum += (P_DEPTH * s.pts[j].lr).powi(2);
             }
-            sum += (P_DEPTH * s.pts[j].lr).powi(2);
-        }
+            sum
+        };
+        let mut sum: f64 = spread(part).iter().sum();
         for i in 1..s.r.len() - 1 {
             let (a, b) = Self::accel(s, i);
             sum += a.norm_squared() + b.norm_squared();
@@ -566,42 +642,35 @@ impl Problem<'_> {
 
     /// One damped Gauss-Newton step; also the undamped inverse global block.
     #[allow(clippy::type_complexity)]
-    fn step(&self, s: &State, lambda: f64) -> Option<(State, SMatrix<f64, GLOBALS, GLOBALS>)> {
+    fn step(
+        &self,
+        s: &State,
+        lambda: f64,
+        work: &Work,
+    ) -> Option<(State, SMatrix<f64, GLOBALS, GLOBALS>)> {
         let n = s.r.len();
         let seg = s.segments();
         let act = self.active();
         let dof = self.dof();
-        let span = |&j: &usize| {
-            let t = &self.tracks[j];
-            t[t.len() - 1].frame - t[0].frame + 5
-        };
-        let w = dof * act.iter().map(span).max()? - 1;
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |x| x.get())
-            .min(8);
-        type Elim = (usize, usize, Vec<[f64; 3]>, M3, V3);
-        let parts: Vec<(System, Vec<Elim>)> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..threads)
-                .map(|t| {
-                    let (seg, act) = (&seg, &act);
-                    sc.spawn(move || {
-                        let mut sys = System::new(dof * n, w);
-                        let mut el = Vec::new();
-                        for &j in act.iter().skip(t).step_by(threads) {
-                            el.extend(self.eliminate(s, seg, j, lambda, &mut sys));
-                        }
-                        (sys, el)
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        spread(|t| {
+            let sys = &mut *work.parts[t].lock().unwrap();
+            sys.h.clear();
+            sys.h.resize(dof * n * 4 * dof, 0.0);
+            sys.right.clear();
+            sys.right.resize(dof * n, [0.0; RIGHT]);
+            sys.corner.fill(0.0);
+            sys.tracks.clear();
+            sys.z.clear();
+            for &j in act.iter().skip(t).step_by(threads()) {
+                if self.translation {
+                    self.eliminate::<6>(s, &seg, j, lambda, sys);
+                } else {
+                    self.eliminate::<3>(s, &seg, j, lambda, sys);
+                }
+            }
         });
-        let mut it = parts.into_iter();
-        let (mut sys, mut elim) = it.next()?;
-        for (p, e) in it {
-            sys.add(&p);
-            elim.extend(e);
-        }
+        let mut parts: Vec<_> = work.parts.iter().map(|p| p.lock().unwrap()).collect();
+        let sys = &mut *parts[0];
         for i in 1..n - 1 {
             let (ra, ca) = Self::accel(s, i);
             let both = [(0, ra, P_ROT_ACC), (3, ca, P_POS_ACC)];
@@ -610,28 +679,88 @@ impl Problem<'_> {
                 for a in 0..3 {
                     for (x, &(fi, wi)) in k.iter().enumerate() {
                         let r = dof * fi + off + a;
-                        sys.rhs[r] -= wi * e[a];
-                        sys.diag[r] += wi * wi;
+                        sys.right[r][GLOBALS] -= wi * e[a];
                         for &(fj, wj) in &k[..=x] {
-                            *sys.at(r, dof * fj + off + a) += wi * wj;
+                            sys.h[r * 4 * dof + dof * (3 + fj - fi) + off + a] += wi * wj;
                         }
                     }
                 }
             }
         }
         let (ge, gj) = self.global_prior(s);
-        sys.corner += gj.transpose() * gj;
-        sys.rhs_g -= gj.transpose() * ge;
-        for i in 0..dof * n {
-            // gauge: first pose fixed
-            let d = if i < dof {
-                1e12
-            } else {
-                lambda * sys.diag[i] + 1e-9
-            };
-            *sys.at(i, i) += d;
+        let mut corner: SMatrix<f64, RIGHT, RIGHT> = parts.iter().map(|p| p.corner).sum();
+        let mut g = corner.fixed_view_mut::<GLOBALS, RIGHT>(0, 0);
+        let mut left = g.fixed_view_mut::<GLOBALS, GLOBALS>(0, 0);
+        left += gj.transpose() * gj;
+        let mut rhs = g.fixed_view_mut::<GLOBALS, 1>(0, GLOBALS);
+        rhs -= gj.transpose() * ge;
+
+        // Every track with its rows of `z`.
+        let mut order: Vec<(&Reduced, &[f64])> = parts
+            .iter()
+            .flat_map(|p| p.tracks.iter().map(|t| (t, &p.z[t.z..])))
+            .collect();
+        order.sort_by_key(|t| t.0.lo);
+        // First column of every block of rows, in ascending order.
+        let count = (dof * n).div_ceil(B);
+        let mut first: Vec<usize> = (0..count)
+            .map(|i| (i * B).saturating_sub(3 * dof) / B * B)
+            .collect();
+        for (t, _) in &order {
+            for f in &mut first[t.lo * dof / B..=(t.lo * dof + t.m - 1) / B] {
+                *f = (*f).min(t.lo * dof / B * B);
+            }
         }
-        let (x, xg, inv) = sys.solve()?;
+        let (next, blocks) = (
+            AtomicUsize::new(0),
+            Vec::from_iter((0..count).map(|_| OnceLock::new())),
+        );
+        spread(|_| {
+            let mut z = work.take();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if i >= count {
+                    break;
+                }
+                let a = work.take();
+                let rows = self.rows(&parts, &order, i, first[i], n, lambda, a, &mut z);
+                let _ = blocks[i].set(rows.factor(i, &blocks));
+            }
+            work.give([z]);
+        });
+        let blocks: Vec<Rows> = blocks
+            .into_iter()
+            .map(|b| b.into_inner()?)
+            .collect::<Option<_>>()?;
+        for r in blocks.iter().flat_map(|b| &b.right) {
+            let r = SMatrix::<f64, RIGHT, 1>::from(*r);
+            corner -= r * r.transpose();
+        }
+        let inv = corner
+            .fixed_view::<GLOBALS, GLOBALS>(0, 0)
+            .cholesky()?
+            .inverse();
+        let xg = inv * corner.fixed_view::<GLOBALS, 1>(0, GLOBALS);
+        let right: SMatrix<f64, RIGHT, 1> =
+            SMatrix::from_fn(|g, _| if g < GLOBALS { -xg[g] } else { 1.0 });
+        let mut x = vec![0.0; dof * n];
+        for (i, b) in blocks.iter().enumerate() {
+            for (r, y) in b.right.iter().enumerate() {
+                x[i * B + r] = right.dot(&SMatrix::from(*y));
+            }
+        }
+        for (i, b) in blocks.iter().enumerate().rev() {
+            for (r, row) in b.a.chunks_exact(b.width).enumerate().rev() {
+                let (done, at) = x[b.lo..].split_at_mut(i * B + r - b.lo);
+                at[0] /= row[done.len()];
+                for (x, l) in done.iter_mut().zip(row) {
+                    *x -= l * at[0];
+                }
+            }
+        }
+
+        work.give(blocks.into_iter().map(|b| b.a));
+
         let mut o = s.clone();
         o.lens.f *= xg[0].clamp(-0.3, 0.3).exp();
         o.lens.k1 += xg[1];
@@ -644,17 +773,16 @@ impl Problem<'_> {
                 o.c[i] += V3::from_column_slice(&x[3..]);
             }
         }
-        for (j, lo, wm, vi, b) in elim {
-            let mut r = b;
-            let m = wm.len() - GLOBALS;
-            for (k, row) in wm.iter().enumerate() {
-                let v = if k < m { x[dof * lo + k] } else { xg[k - m] };
-                for a in 0..3 {
-                    r[a] -= row[a] * v;
-                }
-            }
-            let d = vi * r;
-            let p = &mut o.pts[j];
+        for (t, z) in order {
+            let x = &x[dof * t.lo..][..t.m];
+            let d = V3::from_fn(|a, _| {
+                let (z, zg) = z[a * (t.m + RIGHT)..][..t.m + RIGHT].split_at(t.m);
+                zg.iter().zip(&right).map(|(z, x)| z * x).sum::<f64>() - dot(z, x)
+            });
+            let Some(d) = t.l.tr_solve_lower_triangular(&d) else {
+                continue;
+            };
+            let p = &mut o.pts[t.track];
             p.dir = (p.dir + basis(&p.dir) * d.xy()).normalize();
             if self.translation {
                 p.lr = (p.lr + d.z.clamp(-1.0, 1.0)).clamp(-12.0, 6.0);
@@ -663,111 +791,205 @@ impl Problem<'_> {
         Some((o, inv))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn eliminate(
+    /// Block `i` of the rows of the reduced system, from column `lo` on.
+    #[allow(clippy::too_many_arguments)]
+    fn rows(
+        &self,
+        parts: &[std::sync::MutexGuard<Normal>],
+        order: &[(&Reduced, &[f64])],
+        i: usize,
+        lo: usize,
+        n: usize,
+        lambda: f64,
+        mut a: Vec<f64>,
+        z: &mut Vec<f64>,
+    ) -> Rows {
+        let dof = self.dof();
+        let (from, to) = (i * B, ((i + 1) * B).min(dof * n));
+        let width = to - lo;
+        a.clear();
+        a.resize((to - from) * width, 0.0);
+        let mut right = vec![[0.0; RIGHT]; to - from];
+        for (r, row) in a.chunks_exact_mut(width).enumerate() {
+            let k = from + r;
+            // The first frames have fewer than three before them.
+            let frame = k / dof * dof;
+            let cut = (3 * dof).saturating_sub(frame);
+            let start = frame + cut - 3 * dof - lo;
+            for p in parts {
+                let h = &p.h[k * 4 * dof + cut..(k + 1) * 4 * dof];
+                for (x, h) in row[start..].iter_mut().zip(h) {
+                    *x += h;
+                }
+                for (x, y) in right[r].iter_mut().zip(&p.right[k]) {
+                    *x += y;
+                }
+            }
+            // gauge: first pose fixed
+            let x = &mut row[k - lo];
+            *x += if k < dof { 1e12 } else { lambda * *x + 1e-9 };
+        }
+        // The tracks seen in these frames, as rows of `z`. They are sorted, so
+        // those that reach back to a column come first, and nothing left of the
+        // block of columns where a track starts is used.
+        let wide = 3 * B;
+        let mut starts = Vec::new();
+        for (t, rows) in order {
+            let (a, b) = (t.lo * dof, t.lo * dof + t.m);
+            if a >= to {
+                break;
+            }
+            if b <= from {
+                continue;
+            }
+            for r in 0..dof.div_ceil(3) + 1 {
+                let used = starts.len() * width;
+                if z.len() < used + width {
+                    z.resize(used + width, 0.0);
+                }
+                starts.push(a);
+                let row = &mut z[used..used + width];
+                let end = b.min(to);
+                row[(a - lo) / wide * wide..a - lo].fill(0.0);
+                row[a - lo..end - lo].copy_from_slice(&rows[r * (t.m + RIGHT)..][..end - a]);
+                row[end - lo..].fill(0.0);
+            }
+        }
+        for c in (lo..to).step_by(wide) {
+            let end = (c + wide).min(to);
+            let k = starts.partition_point(|&s| s < end);
+            subtract(
+                &mut a[c - lo..],
+                width,
+                (to - from, k, end - c),
+                (z.get(from - lo..).unwrap_or_default(), 1, width),
+                (z.get(c - lo..).unwrap_or_default(), width, 1),
+            );
+        }
+        Rows {
+            lo,
+            width,
+            a,
+            right,
+        }
+    }
+
+    /// Add track `j` to the normal equations and eliminate its point.
+    /// `D` is the number of unknowns per frame.
+    fn eliminate<const D: usize>(
         &self,
         s: &State,
         seg: &[Segment],
         j: usize,
         lambda: f64,
-        sys: &mut System,
-    ) -> Option<(usize, usize, Vec<[f64; 3]>, M3, V3)> {
-        let n = s.r.len();
+        sys: &mut Normal,
+    ) {
         let t = &self.tracks[j];
         let lo = t[0].frame.saturating_sub(2);
-        let hi = (t[t.len() - 1].frame + 2).min(n - 1);
-        let dof = self.dof();
-        let m = dof * (hi - lo + 1);
-        let mut wm = vec![[0.0; 3]; m + GLOBALS];
+        let hi = (t[t.len() - 1].frame + 2).min(s.r.len() - 1);
+        let m = D * (hi - lo + 1);
+        let len = m + RIGHT;
+        let at = sys.z.len();
+        sys.z.resize(at + 3 * len, 0.0);
+        let z = &mut sys.z[at..];
         let mut v = M3::zeros();
-        let mut b = V3::zeros();
         let s2 = self.scale * self.scale;
         for o in t {
-            let mut q = s.eval(seg, j, o, self.height, true);
+            let mut q = s.eval(seg, j, o, self.height);
             let wt = 1.0 / (1.0 + q.e.norm_squared() / s2);
             if !self.translation {
                 q.pt.set_column(2, &Vector2::zeros());
             }
             v += q.pt.transpose() * q.pt * wt;
-            b -= q.pt.transpose() * q.e * wt;
-            sys.corner += q.glob.transpose() * q.glob * wt;
-            sys.rhs_g -= q.glob.transpose() * q.e * wt;
-            let gw = q.glob.transpose() * q.pt * wt;
-            for g in 0..GLOBALS {
-                for a in 0..3 {
-                    wm[m + g][a] += gw[(g, a)];
+            let [gx, gy]: [[f64; RIGHT]; 2] = std::array::from_fn(|y| {
+                std::array::from_fn(|g| if g < GLOBALS { q.glob[(y, g)] } else { -q.e[y] })
+            });
+            for a in 0..RIGHT {
+                for b in 0..RIGHT {
+                    sys.corner[(a, b)] += (gx[a] * gx[b] + gy[a] * gy[b]) * wt;
+                }
+                for c in 0..3 {
+                    z[c * len + m + a] += (gx[a] * q.pt[(0, c)] + gy[a] * q.pt[(1, c)]) * wt;
                 }
             }
-            for a in 0..4 {
-                let ia = dof * q.knots[a];
-                let jt = q.pose[a].transpose() * wt;
-                let (jw, je, jg) = (jt * q.pt, jt * q.e, jt * q.glob);
-                for r in 0..dof {
-                    for c in 0..3 {
-                        wm[ia - dof * lo + r][c] += jw[(r, c)];
-                    }
-                    sys.rhs[ia + r] -= je[r];
-                    for g in 0..GLOBALS {
-                        sys.border[ia + r][g] += jg[(r, g)];
+            // The derivatives by the poses of the four frames up to the last knot.
+            // At the ends of the shot several knots are the same frame.
+            let last = q.knots[3];
+            let mut px = [[0.0; D]; 4];
+            let mut py = [[0.0; D]; 4];
+            for (k, d) in q.knots.iter().zip(&q.pose) {
+                for r in 0..D {
+                    px[3 + k - last][r] += d[(0, r)];
+                    py[3 + k - last][r] += d[(1, r)];
+                }
+            }
+            for a in 3 + q.knots[0] - last..4 {
+                let f = last + a - 3;
+                for c in 0..3 {
+                    let (x, y) = (q.pt[(0, c)] * wt, q.pt[(1, c)] * wt);
+                    let z = &mut z[c * len + (f - lo) * D..][..D];
+                    for r in 0..D {
+                        z[r] += px[a][r] * x + py[a][r] * y;
                     }
                 }
-                for c in 0..4 {
-                    let ic = dof * q.knots[c];
-                    let h = jt * q.pose[c];
-                    for r in 0..dof {
-                        for k in 0..dof {
-                            if ic + k <= ia + r {
-                                *sys.at(ia + r, ic + k) += h[(r, k)];
-                            }
-                        }
-                        if ia == ic {
-                            sys.diag[ia + r] += h[(r, r)];
+                let rows = sys.h[f * D * 4 * D..][..D * 4 * D].chunks_exact_mut(4 * D);
+                let right = &mut sys.right[f * D..][..D];
+                for ((r, row), right) in rows.enumerate().zip(right) {
+                    let (x, y) = (px[a][r] * wt, py[a][r] * wt);
+                    for g in 0..RIGHT {
+                        right[g] += x * gx[g] + y * gy[g];
+                    }
+                    // The last column block is the frame of the row.
+                    let row = &mut row.as_chunks_mut::<D>().0[3 - a..];
+                    for ((h, px), py) in row.iter_mut().zip(&px).zip(&py) {
+                        for k in 0..D {
+                            h[k] += x * px[k] + y * py[k];
                         }
                     }
                 }
             }
         }
         v[(2, 2)] += P_DEPTH * P_DEPTH;
-        b.z -= P_DEPTH * P_DEPTH * s.pts[j].lr;
+        z[2 * len + m + GLOBALS] -= P_DEPTH * P_DEPTH * s.pts[j].lr;
         for a in 0..3 {
             v[(a, a)] += lambda * v[(a, a)] + 1e-9;
         }
-        let vi = v.try_inverse()?;
-        let y: Vec<[f64; 3]> = wm
-            .iter()
-            .map(|r| (vi * V3::from_column_slice(r)).into())
-            .collect();
-        let base = dof * lo;
-        let [w0, w1, w2]: [Vec<f64>; 3] =
-            std::array::from_fn(|a| wm.iter().map(|r| r[a]).collect());
-        for (i, yi) in y[..m].iter().enumerate() {
-            let row = (base + i) * (sys.w + 1) + sys.w - i;
-            let row = &mut sys.band[row..=row + i];
-            for (((x, a), b), c) in row.iter_mut().zip(&w0).zip(&w1).zip(&w2) {
-                *x -= yi[0] * a + yi[1] * b + yi[2] * c;
-            }
-            sys.rhs[base + i] -= yi[0] * b.x + yi[1] * b.y + yi[2] * b.z;
-            for g in 0..GLOBALS {
-                let r = &wm[m + g];
-                sys.border[base + i][g] -= yi[0] * r[0] + yi[1] * r[1] + yi[2] * r[2];
-            }
+        let Some(l) = v.cholesky().map(|c| c.l()) else {
+            return;
+        };
+        let (z0, rest) = z.split_at_mut(len);
+        let (z1, z2) = rest.split_at_mut(len);
+        for ((a, b), c) in z0.iter_mut().zip(z1).zip(z2) {
+            *a /= l.m11;
+            *b = (*b - l.m21 * *a) / l.m22;
+            *c = (*c - l.m31 * *a - l.m32 * *b) / l.m33;
         }
-        for g in 0..GLOBALS {
-            let yg = V3::from(y[m + g]);
-            sys.rhs_g[g] -= yg.dot(&b);
-            for h in 0..GLOBALS {
-                sys.corner[(g, h)] -= yg.dot(&V3::from(wm[m + h]));
+        for z in z.chunks_exact(len) {
+            let (z, g) = z.split_at(m);
+            for (y, z) in sys.right[D * lo..].iter_mut().zip(z) {
+                for (y, g) in y.iter_mut().zip(g) {
+                    *y -= z * g;
+                }
             }
+            let g = SMatrix::<f64, RIGHT, 1>::from_column_slice(g);
+            sys.corner -= g * g.transpose();
         }
-        Some((j, lo, wm, vi, b))
+        sys.tracks.push(Reduced {
+            track: j,
+            lo,
+            m,
+            z: at,
+            l,
+        });
     }
 
     /// Levenberg-Marquardt. Returns the cost, iterations and convergence.
     fn run(&self, s: &mut State, max: usize) -> (f64, usize, bool) {
+        let work = Work::new();
         let mut cost = self.cost(s);
         let (mut lambda, mut grow, mut small) = (1e-3, 4.0, 0);
         for it in 1..=max {
-            let next = self.step(s, lambda).map(|(o, _)| (self.cost(&o), o));
+            let next = self.step(s, lambda, &work).map(|(o, _)| (self.cost(&o), o));
             match next {
                 Some((mut c, mut o)) if c < cost => {
                     // Robust weights make the steps too short along flat valleys:
@@ -814,7 +1036,7 @@ impl Problem<'_> {
             median(
                 self.tracks[j]
                     .iter()
-                    .map(|o| s.eval(&seg, j, o, self.height, false).e.norm())
+                    .map(|o| s.error(&seg, j, o, self.height).norm())
                     .collect(),
             )
         };
@@ -1124,7 +1346,7 @@ pub fn solve(
         [a.join().unwrap(), b.join().unwrap()]
     });
     let var = (med / 1.177).powi(2);
-    let inv = pb.step(&s, 0.0).map(|(_, i)| i);
+    let inv = pb.step(&s, 0.0, &Work::new()).map(|(_, i)| i);
     let sigma = std::array::from_fn(|g| inv.map_or(f64::INFINITY, |i| (i[(g, g)] * var).sqrt()));
     let e = pb.track_errors(&s);
     let median_px = median(pb.active().iter().map(|&j| e[j]).collect());
@@ -1133,7 +1355,7 @@ pub fn solve(
     let depth_sd = |j: usize, err: f64| {
         let info: f64 = tracks[j]
             .iter()
-            .map(|o| s.eval(&seg, j, o, height, true).pt.column(2).norm_squared())
+            .map(|o| s.eval(&seg, j, o, height).pt.column(2).norm_squared())
             .sum();
         s.pts[j].lr.exp() * err.max(0.05 * unit) / (info + 1e-12).sqrt()
     };
@@ -1254,13 +1476,13 @@ mod tests {
                 frame,
                 p: Vector2::new(900.0, 900.0),
             };
-            let j = s.eval(&s.segments(), 0, &o, 1080.0, true);
+            let j = s.eval(&s.segments(), 0, &o, 1080.0);
             let h = 1e-6;
             let fd = |f: &dyn Fn(&mut State, f64)| {
                 let e = |x| {
                     let mut t = s.clone();
                     f(&mut t, x);
-                    t.eval(&t.segments(), 0, &o, 1080.0, false).e
+                    t.error(&t.segments(), 0, &o, 1080.0)
                 };
                 (e(h) - e(-h)) / (2.0 * h)
             };
