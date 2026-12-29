@@ -1,7 +1,7 @@
 //! Raw frames in and out through the `ffmpeg` command.
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
 
@@ -202,39 +202,49 @@ pub fn probe(path: &Path) -> Result<Info, String> {
 }
 
 pub struct Reader {
-    child: Child,
-    out: BufReader<ChildStdout>,
+    source: Input,
+    run: Run,
+    /// Bytes of one frame.
     size: usize,
-    log: Option<JoinHandle<(Vec<f64>, String)>>,
+    /// Frames returned so far.
+    frames: usize,
+    /// Times read by the hardware decoder before it failed.
+    failed: Option<Vec<f64>>,
 }
 
-impl Reader {
-    /// Frames of `path` in `format`, scaled to `size` when given.
-    pub fn open(
-        path: &Path,
-        span: Span,
-        size: (usize, usize),
-        scale: bool,
-        format: &Format,
-    ) -> Result<Self, String> {
-        let mut filter = String::from("showinfo=checksum=0");
-        if scale {
-            filter += &format!(",scale={}:{}:flags=area", size.0, size.1);
-        }
+/// What to decode.
+struct Input {
+    path: PathBuf,
+    span: Span,
+    filter: String,
+    format: String,
+}
+
+/// One ffmpeg process.
+struct Run {
+    child: Child,
+    out: BufReader<ChildStdout>,
+    log: Option<JoinHandle<(Vec<f64>, String)>>,
+    hardware: bool,
+}
+
+impl Run {
+    fn start(source: &Input, hardware: bool) -> Result<Self, String> {
         let mut child = Command::new("ffmpeg")
             .args(["-nostdin", "-hide_banner", "-nostats", "-v", "info"])
-            // The same pixels for a fraction of the processor time; ffmpeg falls
-            // back to software where the hardware cannot decode the format.
-            .args(if cfg!(target_os = "macos") {
-                &["-hwaccel", "videotoolbox"][..]
+            // Without -xerror ffmpeg drops the frames the hardware fails on and
+            // still reports success.
+            .args(if hardware {
+                &["-xerror", "-hwaccel", "videotoolbox"][..]
             } else {
                 &[]
             })
-            .args(span.args())
+            .args(source.span.args())
             .arg("-i")
-            .arg(path)
-            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", &filter])
-            .args(["-pix_fmt", &format.name, "-f", "rawvideo", "-"])
+            .arg(&source.path)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+            .args(["-vf", &source.filter, "-pix_fmt", &source.format])
+            .args(["-f", "rawvideo", "-"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -258,20 +268,16 @@ impl Reader {
             }
             (times, last)
         });
-        Ok(Reader {
+        Ok(Run {
             child,
             out,
-            size: if format.name == "gray" {
-                size.0 * size.1
-            } else {
-                format.size(size.0, size.1)
-            },
             log: Some(log),
+            hardware,
         })
     }
 
-    pub fn frame(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let mut b = vec![0; self.size];
+    /// Fills `b` with the next frame; false at the end of the output.
+    fn read(&mut self, b: &mut [u8]) -> Result<bool, String> {
         let mut n = 0;
         while n < b.len() {
             match self.out.read(&mut b[n..]).map_err(|e| e.to_string())? {
@@ -280,31 +286,100 @@ impl Reader {
             }
         }
         if n == b.len() {
-            return Ok(Some(b));
+            return Ok(true);
         }
         let ok = self.child.wait().map_err(|e| e.to_string())?.success();
         if n > 0 || !ok {
-            let last = self.log.take().and_then(|l| l.join().ok());
             return Err(format!(
                 "ffmpeg could not decode the input: {}",
-                last.unwrap_or_default().1
+                self.log().1
             ));
         }
-        Ok(None)
+        Ok(false)
     }
 
-    /// Time of every frame in seconds from the start of the span; call it after
-    /// the last frame.
-    pub fn times(mut self) -> Vec<f64> {
+    /// Frame times and the last message, after the process has ended.
+    fn log(&mut self) -> (Vec<f64>, String) {
         self.log
             .take()
             .and_then(|l| l.join().ok())
             .unwrap_or_default()
-            .0
     }
 }
 
-impl Drop for Reader {
+impl Reader {
+    /// Frames of `path` in `format`, scaled to `size` when given.
+    pub fn open(
+        path: &Path,
+        span: Span,
+        size: (usize, usize),
+        scale: bool,
+        format: &Format,
+    ) -> Result<Self, String> {
+        let mut filter = String::from("showinfo=checksum=0");
+        if scale {
+            filter += &format!(",scale={}:{}:flags=area", size.0, size.1);
+        }
+        let source = Input {
+            path: path.into(),
+            span,
+            filter,
+            format: format.name.clone(),
+        };
+        Ok(Reader {
+            // The same pixels for a fraction of the processor time.
+            run: Run::start(&source, cfg!(target_os = "macos"))?,
+            source,
+            size: if format.name == "gray" {
+                size.0 * size.1
+            } else {
+                format.size(size.0, size.1)
+            },
+            frames: 0,
+            failed: None,
+        })
+    }
+
+    pub fn frame(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let mut b = vec![0; self.size];
+        let more = match self.run.read(&mut b) {
+            Err(_) if self.run.hardware => {
+                self.software()?;
+                self.run.read(&mut b)?
+            }
+            r => r?,
+        };
+        self.frames += more as usize;
+        Ok(more.then_some(b))
+    }
+
+    /// Continues with the software decoder behind the last returned frame.
+    fn software(&mut self) -> Result<(), String> {
+        let mut times = self.run.log().0;
+        times.truncate(self.frames);
+        self.failed = Some(times);
+        self.run = Run::start(&self.source, false)?;
+        let mut b = vec![0; self.size];
+        for _ in 0..self.frames {
+            if !self.run.read(&mut b)? {
+                return Err("the video decoders disagree about its frames".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Time of every frame in seconds from the start of the span; call it after
+    /// the last frame.
+    pub fn times(mut self) -> Result<Vec<f64>, String> {
+        let times = self.run.log().0;
+        if self.failed.is_some_and(|f| !times.starts_with(&f)) {
+            return Err("the video decoders disagree about its frames".into());
+        }
+        Ok(times)
+    }
+}
+
+impl Drop for Run {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -644,6 +719,40 @@ fn matroska_head(f: &Format, (w, h): (usize, usize)) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_hardware_decoder_loses_no_frames() {
+        let path = std::env::temp_dir().join(format!("tebure-{}.mkv", std::process::id()));
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=640x480:r=30:d=1", "-c:v", "ffv1"])
+            .arg(&path)
+            .status();
+        assert!(made.unwrap().success());
+        let read = |fail: Option<usize>| {
+            let span = Span::default();
+            let mut r = Reader::open(&path, span, (640, 480), false, &Format::gray()).unwrap();
+            let mut frames = Vec::new();
+            loop {
+                if fail == Some(frames.len()) && r.failed.is_none() {
+                    r.run.hardware = true;
+                    r.run.child.kill().unwrap();
+                }
+                match r.frame().unwrap() {
+                    Some(f) => frames.push(f),
+                    None => break,
+                }
+            }
+            assert_eq!(r.failed.is_some(), fail.is_some());
+            (frames, r.times().unwrap())
+        };
+        let whole = read(None);
+        assert_eq!((whole.0.len(), whole.1.len()), (30, 30));
+        for k in [0, 7] {
+            assert!(read(Some(k)) == whole, "failure at frame {k}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn pixel_formats() {

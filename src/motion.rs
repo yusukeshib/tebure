@@ -97,7 +97,7 @@ pub fn analyze(
         t.push(&f);
         progress("tracked frames", t.frames, 0);
     }
-    let times = r.times();
+    let times = r.times()?;
     if t.frames == 0 {
         return Err("no video frames in the requested part".into());
     }
