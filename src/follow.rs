@@ -65,7 +65,7 @@ impl Follower {
             Bind::Values(6, points),
             Bind::Values(7, out),
         ];
-        run.track("follow", &params, [count.div_ceil(64), 1], &binds);
+        run.track("follow", &params, [count, 1], &binds);
     }
 
     /// Room for `points` and for `times` results of each.

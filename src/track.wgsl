@@ -70,20 +70,44 @@ fn tap(second: bool, at: vec2f, l: i32) -> vec3f {
     return textureSampleLevel(a, s, uv, f32(l)).xyz;
 }
 
+// A workgroup follows one point; each invocation sums a part of its window.
+const PARTS = 64u;
+const EACH = 7u;
+var<workgroup> part: array<vec3f, PARTS>;
+var<workgroup> whole: vec3f;
+
+fn total(id: u32, v: vec3f) -> vec3f {
+    part[id] = v;
+    workgroupBarrier();
+    if (id == 0u) {
+        var t = vec3f(0.0);
+        for (var k = 0u; k < PARTS; k++) { t += part[k]; }
+        whole = t;
+    }
+    return workgroupUniformLoad(&whole);
+}
+
+// Place `k` of the window, and whether it is one.
+fn place(id: u32, k: u32) -> vec3f {
+    let n = i32(id * EACH + k);
+    let side = 2 * R + 1;
+    return vec3f(f32(n % side - R), f32(n / side - R), f32(n < side * side));
+}
+
 // Follows `p` over levels `hi..=lo`; z is 0 for a lost point.
-fn lk(back: bool, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec3f {
+fn lk(id: u32, back: bool, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec3f {
     var q = guess;
     for (var l = hi; l >= lo; l--) {
         let k = 1.0 / f32(1 << u32(l));
         let pl = p * k;
         var ql = q * k;
         var m = vec3f(0.0);
-        for (var y = -R; y <= R; y++) {
-            for (var x = -R; x <= R; x++) {
-                let g = tap(back, pl + vec2f(f32(x), f32(y)), l).yz;
-                m += vec3f(g.x * g.x, g.x * g.y, g.y * g.y);
-            }
+        for (var k = 0u; k < EACH; k++) {
+            let r = place(id, k);
+            let g = r.z * tap(back, pl + r.xy, l).yz;
+            m += vec3f(g.x * g.x, g.x * g.y, g.y * g.y);
         }
+        m = total(id, m);
         let least = 0.5 * (m.x + m.z - sqrt((m.x - m.z) * (m.x - m.z) + 4.0 * m.y * m.y));
         if (least / 441.0 < 0.02) {
             if (l == lo) { return vec3f(0.0); }
@@ -94,14 +118,13 @@ fn lk(back: bool, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec3f {
         var last = vec2f(0.0);
         for (var n = 0; n < 30; n++) {
             if (!(all(ql >= vec2f(0.0)) && all(ql < size))) { return vec3f(0.0); }
-            var e = vec2f(0.0);
-            for (var y = -R; y <= R; y++) {
-                for (var x = -R; x <= R; x++) {
-                    let r = vec2f(f32(x), f32(y));
-                    let t = tap(back, pl + r, l);
-                    e += (t.x - tap(!back, ql + r, l).x) * t.yz;
-                }
+            var e = vec3f(0.0);
+            for (var k = 0u; k < EACH; k++) {
+                let r = place(id, k);
+                let t = tap(back, pl + r.xy, l);
+                e += r.z * vec3f((t.x - tap(!back, ql + r.xy, l).x) * t.yz, 0.0);
             }
+            e = total(id, e);
             let d = vec2f(m.z * e.x - m.y * e.y, m.x * e.y - m.y * e.x) / det;
             ql += d;
             if (length(d) < 0.01) { break; }
@@ -117,25 +140,25 @@ fn lk(back: bool, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec3f {
 }
 
 // New place and forward-backward error; z is 0 for a lost point.
-fn both(p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec4f {
-    let q = lk(false, p, guess, hi, lo);
+fn both(id: u32, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec4f {
+    let q = lk(id, false, p, guess, hi, lo);
     if (q.z == 0.0) { return vec4f(0.0); }
-    let r = lk(true, q.xy, q.xy + p - guess, hi, lo);
+    let r = lk(id, true, q.xy, q.xy + p - guess, hi, lo);
     let e = length(r.xy - p);
     if (r.z == 0.0 || !(e < MAX_FB)) { return vec4f(0.0); }
     return vec4f(q.xy, 1.0, e);
 }
 
 @compute @workgroup_size(64)
-fn follow(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= u.count) { return; }
-    let p = points[id.x];
-    var r = both(p, p, u.levels - 1, COARSE);
+fn follow(@builtin(workgroup_id) at: vec3u, @builtin(local_invocation_index) id: u32) {
+    if (id == 0u) { whole = vec3f(points[at.x], 0.0); }
+    let p = workgroupUniformLoad(&whole).xy;
+    var r = both(id, p, p, u.levels - 1, COARSE);
     if (r.z > 0.0) {
         for (var lo = COARSE - 1; lo >= 0; lo--) {
-            let n = both(p, r.xy, lo + 1, lo);
+            let n = both(id, p, r.xy, lo + 1, lo);
             if (n.z > 0.0 && length(n.xy - r.xy) < 3.0 && n.w < r.w + 0.2) { r = n; }
         }
     }
-    found[u.off + id.x] = r;
+    if (id == 0u) { found[u.off + at.x] = r; }
 }
