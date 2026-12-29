@@ -250,6 +250,13 @@ fn exposed(p: texture_2d<f32>, at: vec2f, own: vec2f) -> vec3f {
     return v / f32(u.n);
 }
 
+// Which channels of a frame reached the brightest value it can store: the
+// scene was at least that bright. Rounding luma and colour difference to 8 bit
+// moves a channel by up to 1.3 levels.
+fn clipped(v: vec3f) -> vec3<bool> {
+    return v > vec3f(u.top * (1.0 - 2.2 * 1.5 / 255.0));
+}
+
 // What the exposure of the estimate `a` leaves unexplained in the frame `b`.
 @compute @workgroup_size(8, 8)
 fn residual(@builtin(global_invocation_id) id: vec3u) {
@@ -259,7 +266,9 @@ fn residual(@builtin(global_invocation_id) id: vec3u) {
     let g = things(p);
     var v = vec3f(0.0);
     if (g.z > 0.0) {
-        v = g.z * (textureLoad(b, q, 0).rgb - exposed(a, p, g.xy));
+        let f = textureLoad(b, q, 0).rgb;
+        v = f - exposed(a, p, g.xy);
+        v = g.z * select(v, max(v, vec3f(0.0)), clipped(f));
     }
     textureStore(o, q, vec4f(v, 0.0));
 }
@@ -306,7 +315,8 @@ fn dual(@builtin(global_invocation_id) id: vec3u) {
 fn advance(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
-    let x = clamp(primal(q), vec3f(0.0), vec3f(u.top));
+    // Brighter than `u.top` is possible, see `clipped`.
+    let x = max(primal(q), vec3f(0.0));
     textureStore(o, q, vec4f(x, 0.0));
     textureStore(o2, q, vec4f(x + u.gain * (x - textureLoad(d, q, 0).rgb), 0.0));
 }
@@ -370,8 +380,9 @@ fn change(@builtin(global_invocation_id) id: vec3u) {
             let own = things(p + e - along(path, p, t)).xy;
             v += sharp(a, p + e - own * t);
         }
-        v = g.w * (v / f32(u.n) - exposed(a, p, g.xy));
         let f = textureLoad(b, q, 0).rgb;
+        let seen = exposed(a, p, g.xy);
+        v = g.w * (v / f32(u.n) - select(seen, min(seen, f), clipped(f)));
         v = clamp(f + v, textureLoad(low, q, 0).rgb, textureLoad(high, q, 0).rgb) - f;
     }
     textureStore(o, q, vec4f(v, 0.0));
