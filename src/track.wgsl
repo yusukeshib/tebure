@@ -75,13 +75,21 @@ const PARTS = 64u;
 const EACH = 7u;
 var<workgroup> part: array<vec3f, PARTS>;
 var<workgroup> whole: vec3f;
+var<workgroup> some: array<vec3f, 8>;
 
+// The sum over all parts, in two stages.
 fn total(id: u32, v: vec3f) -> vec3f {
     part[id] = v;
     workgroupBarrier();
+    if (id < 8u) {
+        var t = vec3f(0.0);
+        for (var k = id; k < PARTS; k += 8u) { t += part[k]; }
+        some[id] = t;
+    }
+    workgroupBarrier();
     if (id == 0u) {
         var t = vec3f(0.0);
-        for (var k = 0u; k < PARTS; k++) { t += part[k]; }
+        for (var k = 0u; k < 8u; k++) { t += some[k]; }
         whole = t;
     }
     return workgroupUniformLoad(&whole);
@@ -139,10 +147,11 @@ fn lk(id: u32, back: bool, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec3f {
     return vec3f(q, 1.0);
 }
 
-// New place and forward-backward error; z is 0 for a lost point.
-fn both(id: u32, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec4f {
+// New place and forward-backward error; z is 0 for a lost point, and for one that
+// ends `near.z` or more from `near.xy`.
+fn both(id: u32, near: vec3f, p: vec2f, guess: vec2f, hi: i32, lo: i32) -> vec4f {
     let q = lk(id, false, p, guess, hi, lo);
-    if (q.z == 0.0) { return vec4f(0.0); }
+    if (q.z == 0.0 || length(q.xy - near.xy) >= near.z) { return vec4f(0.0); }
     let r = lk(id, true, q.xy, q.xy + p - guess, hi, lo);
     let e = length(r.xy - p);
     if (r.z == 0.0 || !(e < MAX_FB)) { return vec4f(0.0); }
@@ -156,10 +165,10 @@ fn follow(@builtin(workgroup_id) at: vec3u, @builtin(local_invocation_index) id:
     let point = workgroupUniformLoad(&whole);
     let p = point.xy;
     var r = vec4f(0.0);
-    if (point.z > 0.0) { r = both(id, p, p, u.levels - 1, COARSE); }
+    if (point.z > 0.0) { r = both(id, vec3f(p, 1e9), p, p, u.levels - 1, COARSE); }
     if (r.z > 0.0) {
         for (var lo = COARSE - 1; lo >= 0; lo--) {
-            let n = both(id, p, r.xy, lo + 1, lo);
+            let n = both(id, vec3f(r.xy, 3.0), p, r.xy, lo + 1, lo);
             if (n.z > 0.0 && length(n.xy - r.xy) < 3.0 && n.w < r.w + 0.2) { r = n; }
         }
     }

@@ -953,7 +953,6 @@ impl Repair {
 }
 
 /// Every movement replaced by the median around it; single points go astray.
-/// Only every second place was followed; the others get the trust around them.
 fn middle(f: &[(P2, f32)], w: usize) -> Vec<(P2, f32)> {
     let h = f.len() / w;
     let mut out = f.to_vec();
@@ -962,19 +961,6 @@ fn middle(f: &[(P2, f32)], w: usize) -> Vec<(P2, f32)> {
             let near = (y.saturating_sub(1)..(y + 2).min(h))
                 .flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x));
             let near: Vec<P2> = near.filter(|k| f[*k].1 > 0.05).map(|k| f[k].0).collect();
-            if (x + y) % 2 == 1 {
-                let beside = [
-                    (x > 0).then(|| y * w + x - 1),
-                    (x + 1 < w).then_some(y * w + x + 1),
-                    (y > 0).then(|| (y - 1) * w + x),
-                    (y + 1 < h).then_some((y + 1) * w + x),
-                ];
-                let (n, sum) = beside
-                    .iter()
-                    .flatten()
-                    .fold((0, 0.0), |(n, s), k| (n + 1, s + f[*k].1));
-                o.1 = sum / n as f32;
-            }
             if near.len() > 2 {
                 o.0 = P2::from_fn(|c, _| {
                     let mut v: Vec<f32> = near.iter().map(|p| p[c]).collect();
