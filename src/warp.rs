@@ -168,7 +168,7 @@ pub struct Warp {
 /// Frames over which a scene point fades in and out of the depth estimate.
 const FADE: f64 = 15.0;
 /// Output positions are computed on this grid (analysis px) and interpolated.
-const CELL: f64 = 32.0;
+pub(crate) const CELL: f64 = 32.0;
 /// Largest bend from depth differences, as a share of the picture width.
 const MAX_BEND: f64 = 0.003;
 
@@ -684,6 +684,26 @@ impl Warp {
         self.map(i, self.strength[i], self.zoom[i], &self.border(48))
     }
 
+    /// Place in the source of a grid of output px, [`CELL`] apart, and its size.
+    pub(crate) fn mesh(&self, i: usize) -> (Vec<P2>, (usize, usize)) {
+        let (gw, gh) = (
+            (self.m.width as f64 / CELL).ceil() as usize + 1,
+            (self.m.height as f64 / CELL).ceil() as usize + 1,
+        );
+        let grid: Vec<P2> = (0..gw * gh)
+            .map(|k| P2::new((k % gw) as f64, (k / gw) as f64) * CELL)
+            .collect();
+        let t = std::thread::available_parallelism().map_or(4, |x| x.get());
+        let map = std::thread::scope(|sc| {
+            let hs: Vec<_> = grid
+                .chunks(grid.len().div_ceil(t))
+                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom[i], c)))
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        (map, (gw, gh))
+    }
+
     /// Resample a source frame of any size; the output is `canvas`, centred in
     /// the source frame.
     pub fn render(
@@ -711,21 +731,8 @@ impl Warp {
         (w, h): (usize, usize),
         canvas: (usize, usize),
     ) -> Vec<u8> {
-        let (gw, gh) = (
-            (self.m.width as f64 / CELL).ceil() as usize + 1,
-            (self.m.height as f64 / CELL).ceil() as usize + 1,
-        );
-        let grid: Vec<P2> = (0..gw * gh)
-            .map(|k| P2::new((k % gw) as f64, (k / gw) as f64) * CELL)
-            .collect();
+        let (map, (gw, gh)) = self.mesh(i);
         let t = std::thread::available_parallelism().map_or(4, |x| x.get());
-        let map: Vec<P2> = std::thread::scope(|sc| {
-            let hs: Vec<_> = grid
-                .chunks(grid.len().div_ceil(t))
-                .map(|c| sc.spawn(move || self.map(i, self.strength[i], self.zoom[i], c)))
-                .collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
         let s = P2::new(
             self.m.width as f64 / w as f64,
             self.m.height as f64 / h as f64,

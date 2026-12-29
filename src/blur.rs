@@ -11,6 +11,7 @@ use crate::track::{Level, follow, pyramid};
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 type P2 = nalgebra::Vector2<f32>;
 
@@ -409,7 +410,7 @@ struct Known {
 }
 
 pub struct Repair {
-    gpu: Gpu,
+    gpu: Rc<Gpu>,
     size: (usize, usize),
     colour: Colour,
     known: HashMap<usize, Known>,
@@ -425,7 +426,7 @@ struct Things {
 
 impl Repair {
     /// `size` is that of the analysed picture.
-    pub fn new(gpu: Gpu, size: (usize, usize), colour: Colour) -> Self {
+    pub fn new(gpu: Rc<Gpu>, size: (usize, usize), colour: Colour) -> Self {
         Repair {
             gpu,
             size,

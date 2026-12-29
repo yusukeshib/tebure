@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use tebure::blur::{Colour, Repair, sequence};
+use tebure::draw::Painter;
 use tebure::gpu::Gpu;
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
 use tebure::video::{Codec, Format, Info, Reader, Sink, Span, Writer, probe};
@@ -500,15 +502,17 @@ fn check_look(l: &Look) {
     }
 }
 
-/// The graphics processor, when it is needed; missing it is known before any work.
-fn check_blur(b: &Blur, l: &Look) -> Option<Gpu> {
-    if b.motion_blur == BlurLook::Keep {
-        return None;
-    }
-    if l.stabilize == Mode::Off {
+/// The graphics processor. Only the repair cannot do without; missing it is
+/// known before any work.
+fn check_blur(b: &Blur, l: &Look) -> Option<Rc<Gpu>> {
+    let repair = b.motion_blur == BlurLook::Repair;
+    if repair && l.stabilize == Mode::Off {
         usage("--motion-blur repair needs --stabilize smooth or lock");
     }
-    Some(Gpu::new().unwrap_or_else(|e| usage(format!("--motion-blur repair: {e}"))))
+    match Gpu::new() {
+        Err(e) if repair => usage(format!("--motion-blur repair: {e}")),
+        g => g.ok().map(Rc::new),
+    }
 }
 
 fn check_encode(e: &Encode, out: &Path) {
@@ -858,7 +862,8 @@ fn render(
     info: &Info,
     m: &MotionFile,
     look: &Look,
-    gpu: Option<Gpu>,
+    blur: &Blur,
+    gpu: Option<Rc<Gpu>>,
     e: &Encode,
     out: &Out,
 ) -> Res<Value> {
@@ -869,7 +874,9 @@ fn render(
     let full = full_range(info);
     let mut exposure = Vec::new();
     let mut repair = None;
+    let mut painter = Painter::new(gpu.clone());
     if let Some(gpu) = gpu
+        && blur.motion_blur == BlurLook::Repair
         && let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref())
     {
         let colour = Colour::of(info, full);
@@ -906,7 +913,9 @@ fn render(
             }
         }
         let g = match warp {
-            Some(w) => w.render(k, &f, &info.format, full, size, sink.size),
+            Some(w) => painter
+                .paint(w, k, &f, &info.format, full, size, sink.size)
+                .map_err(Fail::Output)?,
             None => cut_out(&f, &info.format, size, sink.size),
         };
         w.write(&g).map_err(Fail::Output)?;
@@ -1001,7 +1010,7 @@ fn correct(
     let info = read_info(input)?;
     trial(input, &info, e, out)?;
     let m = run_analysis(input, &info, part, hints)?;
-    render(input, &info, &m, look, gpu, e, out)
+    render(input, &info, &m, look, blur, gpu, e, out)
 }
 
 fn trial(input: &Path, info: &Info, e: &Encode, out: &Out) -> Res<()> {
@@ -1043,7 +1052,7 @@ fn only_render(
     let gpu = check_blur(blur, look);
     let m = read_motion(motion, input, &info)?;
     trial(input, &info, e, out)?;
-    render(input, &info, &m, look, gpu, e, out)
+    render(input, &info, &m, look, blur, gpu, e, out)
 }
 
 /// Frames in the sheet of a .png preview.
@@ -1124,6 +1133,7 @@ fn preview(
     .map_err(Fail::Output)?;
     let say = progress();
     let mut done = 0;
+    let mut painter = Painter::new(Gpu::new().ok().map(Rc::new));
     for i in a..b {
         let Some(mut f) = r.frame().map_err(Fail::Input)? else {
             return Err(Fail::Input("the video ended early".into()));
@@ -1131,7 +1141,18 @@ fn preview(
         if picks.get(done) != Some(&i) {
             continue;
         }
-        let g = one_preview(&plan, &m, i, &mut f, f420, full, (w, h), layout);
+        let g = one_preview(
+            &mut painter,
+            &plan,
+            &m,
+            i,
+            &mut f,
+            f420,
+            full,
+            (w, h),
+            layout,
+        )
+        .map_err(Fail::Output)?;
         writer.write(&g).map_err(Fail::Output)?;
         done += 1;
         say("rendered frames", done, count);
@@ -1152,6 +1173,7 @@ fn preview(
 
 #[allow(clippy::too_many_arguments)]
 fn one_preview(
+    painter: &mut Painter,
     plan: &Plan,
     m: &MotionFile,
     i: usize,
@@ -1160,22 +1182,23 @@ fn one_preview(
     full: bool,
     (w, h): (usize, usize),
     layout: Layout,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let (warp, k) = plan.at(m, i);
-    let left = (layout != Layout::Source).then(|| match warp {
-        Some(q) => q.render(k, f, format, full, (w, h), (w, h)),
-        None => f.to_vec(),
-    });
+    let left = match warp {
+        _ if layout == Layout::Source => None,
+        Some(q) => Some(painter.paint(q, k, f, format, full, (w, h), (w, h))?),
+        None => Some(f.to_vec()),
+    };
     if layout == Layout::Stabilized {
-        return left.unwrap();
+        return Ok(left.unwrap());
     }
     if let Some(q) = warp {
         draw(f, w, h, &q.boundary(k), w as f64 / m_width(m, i) as f64);
     }
-    match left {
+    Ok(match left {
         Some(l) => beside(&l, f, w, h),
         None => f.to_vec(),
-    }
+    })
 }
 
 fn m_width(m: &MotionFile, i: usize) -> usize {
