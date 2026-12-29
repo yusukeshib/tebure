@@ -276,10 +276,12 @@ impl State {
     }
 }
 
+/// Threads that share the work. Always the same number: the parts of one step
+/// have to fit together, and asking the system takes long on Linux.
 fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, |x| x.get())
-        .min(8)
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    let count = || std::thread::available_parallelism().map_or(4, |x| x.get());
+    *COUNT.get_or_init(|| count().min(8))
 }
 
 /// Results of `f(t)` for every thread `t`.
