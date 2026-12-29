@@ -12,6 +12,7 @@ pub struct Gpu {
     module: wgpu::ShaderModule,
     warp: wgpu::ShaderModule,
     track: wgpu::ShaderModule,
+    colour: wgpu::ShaderModule,
     kernels: RefCell<HashMap<&'static str, wgpu::ComputePipeline>>,
 }
 
@@ -126,6 +127,7 @@ impl Gpu {
         let module = device.create_shader_module(wgpu::include_wgsl!("blur.wgsl"));
         let warp = device.create_shader_module(wgpu::include_wgsl!("warp.wgsl"));
         let track = device.create_shader_module(wgpu::include_wgsl!("track.wgsl"));
+        let colour = device.create_shader_module(wgpu::include_wgsl!("colour.wgsl"));
         Ok(Gpu {
             device,
             queue,
@@ -133,6 +135,7 @@ impl Gpu {
             module,
             warp,
             track,
+            colour,
             kernels: RefCell::default(),
         })
     }
@@ -297,6 +300,17 @@ impl Batch<'_> {
     /// Runs a kernel that follows points.
     pub fn track(&mut self, name: &'static str, params: &[u8], groups: [usize; 2], binds: &[Bind]) {
         self.dispatch(name, &self.gpu.track, params, groups, binds);
+    }
+
+    /// Runs a kernel on stored frames.
+    pub fn colour(
+        &mut self,
+        name: &'static str,
+        params: &[u8],
+        groups: [usize; 2],
+        binds: &[Bind],
+    ) {
+        self.dispatch(name, &self.gpu.colour, params, groups, binds);
     }
 
     fn dispatch(

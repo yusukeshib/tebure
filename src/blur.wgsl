@@ -294,8 +294,17 @@ fn change(@builtin(global_invocation_id) id: vec3u) {
         let f = textureLoad(b, q, 0).rgb;
         v = clamp(f + v, textureLoad(low, q, 0).rgb, textureLoad(high, q, 0).rgb) - f;
     }
-    let k = 3u * u32(q.y * n.x + q.x);
-    out[k] = v.x;
-    out[k + 1u] = v.y;
-    out[k + 2u] = v.z;
+    textureStore(o, q, vec4f(v, 0.0));
+}
+
+// The differences `b` with softer colour where `c` keeps it; `a` is the picture
+// blurred along the rows. The eye does not see fine colour, only its errors.
+// Where blur is added, the fine colour of the frame has to go, though.
+@compute @workgroup_size(8, 8)
+fn soften(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    let v = load(b, q).xyz;
+    let soft = gauss(a, q, vec2i(0, 1)).yz;
+    textureStore(o, q, vec4f(v.x, mix(v.yz, soft, things(vec2f(q)).x), 0.0));
 }

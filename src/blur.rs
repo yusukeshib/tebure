@@ -6,12 +6,14 @@
 //! is added: equal blurs change nothing, and the blur of a pan and of moving
 //! things stays. Neighbouring frames only serve to measure the exposure time and
 //! the movement of things.
+use crate::draw::{GROUP, ROW};
 use crate::follow::Follower;
-use crate::gpu::{Batch, Bind, Gpu, Image, Params};
+use crate::gpu::{Batch, Bind, Gpu, Image, Params, Values};
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 type P2 = nalgebra::Vector2<f32>;
 
@@ -186,33 +188,6 @@ impl Curve {
     fn top(self) -> f32 {
         if self == Curve::Pq { 10.0 } else { 1.0 }
     }
-
-    fn light(self, x: f32) -> f32 {
-        let x = x.clamp(0.0, 1.0);
-        match self {
-            Curve::Gamma => x.powf(2.2),
-            Curve::Pq => {
-                let p = x.powf(1.0 / 78.84375);
-                let q = (p - 0.835_937_5).max(0.0) / (18.851_563 - 18.6875 * p);
-                10.0 * q.powf(1.0 / 0.159_301_76)
-            }
-            Curve::Hlg if x <= 0.5 => x * x / 3.0,
-            Curve::Hlg => (((x - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0,
-        }
-    }
-
-    fn stored(self, x: f32) -> f32 {
-        let x = x.clamp(0.0, self.top());
-        match self {
-            Curve::Gamma => x.powf(1.0 / 2.2),
-            Curve::Pq => {
-                let p = (x / 10.0).powf(0.159_301_76);
-                ((0.835_937_5 + 18.851_563 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
-            }
-            Curve::Hlg if x <= 1.0 / 12.0 => (3.0 * x).sqrt(),
-            Curve::Hlg => 0.178_832_77 * (12.0 * x - 0.284_668_92).ln() + 0.559_910_7,
-        }
-    }
 }
 
 /// Meaning of the stored numbers of a video.
@@ -279,133 +254,110 @@ impl Colour {
         (128 << (self.format.bits - 8)) as f32
     }
 
-    fn plane(&self, frame: &[u8], k: usize) -> Plane {
+    fn params(&self) -> Vec<u8> {
         let p = self.format.planes(self.size.0, self.size.1);
-        let start: usize = p[..k].iter().map(|p| p.0 * p.1).sum();
-        let (w, h) = p[k];
-        if self.format.bits > 8 {
-            let f = &frame[2 * start..];
-            Plane::new(w, h, |x, y| {
-                let k = 2 * (y * w + x);
-                u16::from_le_bytes([f[k], f[k + 1]]) as f32
-            })
-        } else {
-            let f = &frame[start..];
-            Plane::new(w, h, |x, y| f[y * w + x] as f32)
-        }
+        let whole = |x: usize| (x as u32).to_le_bytes();
+        let real = |x: f32| x.to_le_bytes();
+        [
+            whole(p[0].0),
+            whole(p[0].1),
+            whole(p[1].0),
+            whole(p[1].1),
+            real(self.kr),
+            real(self.kb),
+            real(self.low),
+            real(self.luma),
+            real(self.chroma),
+            real(self.zero()),
+            real((256usize << (self.format.bits - 8)) as f32 - 1.0),
+            real(self.curve.top()),
+            whole(self.curve as usize),
+            whole(8 * self.format.bytes()),
+            whole(GROUP * ROW),
+            real(Paths::CELL as f32),
+        ]
+        .concat()
     }
 
-    /// Light of the luma.
-    fn grey(&self, frame: &[u8], w: usize, h: usize) -> Plane {
-        let k = 1.0 / self.curve.top();
-        resize(&self.plane(frame, 0), w, h)
-            .map(|v| k * self.curve.light((v - self.low) / self.luma))
+    /// Words of a frame.
+    fn words(&self) -> usize {
+        self.format.size(self.size.0, self.size.1).div_ceil(4)
     }
 
-    /// Light of red, green and blue, and an unused value.
-    fn light(&self, frame: &[u8], w: usize, h: usize) -> Vec<f32> {
-        let [y, u, v] = [0, 1, 2].map(|k| resize(&self.plane(frame, k), w, h));
-        let (kr, kb, zero) = (self.kr, self.kb, self.zero());
-        let mut out = vec![0.0; w * h * 4];
-        rows(&mut out, w * 4, |r, line| {
-            for (x, o) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let l = (y.at(x, r) - self.low) / self.luma;
-                let cb = (u.at(x, r) - zero) / self.chroma;
-                let cr = (v.at(x, r) - zero) / self.chroma;
-                let red = l + 2.0 * (1.0 - kr) * cr;
-                let blue = l + 2.0 * (1.0 - kb) * cb;
-                let green = (l - kr * red - kb * blue) / (1.0 - kr - kb);
-                o[0] = self.curve.light(red);
-                o[1] = self.curve.light(green);
-                o[2] = self.curve.light(blue);
-            }
-        });
-        out
+    /// Light of the luma, brightest 1.
+    fn grey(&self, run: &mut Batch, frame: &Values, out: &Image, (w, h): (usize, usize)) {
+        let binds = [Bind::Values(6, frame), Bind::Image(8, out)];
+        run.colour("grey", &self.params(), groups(w, h), &binds);
     }
 
-    /// Adds a change of the light, given at the size `w` x `h`, to the frame.
+    /// Light of red, green and blue, and the stored values.
+    fn light(&self, run: &mut Batch, frame: &Values, out: [&Image; 2], (w, h): (usize, usize)) {
+        let binds = [
+            Bind::Values(6, frame),
+            Bind::Image(8, out[0]),
+            Bind::Image(9, out[1]),
+        ];
+        run.colour("lit", &self.params(), groups(w, h), &binds);
+    }
+
+    /// Adds a change of the light, both of the size `w` x `h`, to the frame.
     /// Detail too fine for that size keeps the share `fine` (a coarse map).
     fn add(
         &self,
-        frame: &[u8],
-        light: &[f32],
-        change: &[f32],
+        gpu: &Gpu,
+        frame: &Values,
+        [light, stored, change]: [&Image; 3],
         (w, h): (usize, usize),
         fine: &Plane,
-    ) -> Vec<u8> {
-        let (kr, kb) = (self.kr, self.kb);
-        let mut d = vec![[0.0f32; 3]; w * h];
-        rows(&mut d, w, |y, line| {
-            for (x, o) in line.iter_mut().enumerate() {
-                let k = y * w + x;
-                let c = &change[3 * k..][..3];
-                if c.iter().all(|c| *c == 0.0) {
-                    continue;
-                }
-                let [r, g, b] = [0, 1, 2].map(|j| {
-                    let a = light[4 * k + j];
-                    self.curve.stored(a + c[j]) - self.curve.stored(a)
-                });
-                let l = kr * r + (1.0 - kr - kb) * g + kb * b;
-                *o = [
-                    l * self.luma,
-                    (b - l) / (2.0 * (1.0 - kb)) * self.chroma,
-                    (r - l) / (2.0 * (1.0 - kr)) * self.chroma,
-                ];
-            }
-        });
-        let max = (256usize << (self.format.bits - 8)) as f32 - 1.0;
-        let b = self.format.bytes();
-        let mut out = Vec::with_capacity(frame.len());
-        for (k, (pw, ph)) in self
-            .format
-            .planes(self.size.0, self.size.1)
-            .into_iter()
-            .enumerate()
-        {
-            let old = self.plane(frame, k);
-            let mut d = Plane::new(w, h, |x, y| d[y * w + x][k]);
-            if k > 0 {
-                // The eye does not see fine colour, only its errors. Where blur is
-                // added, the fine colour of the frame has to go, though.
-                let soft = d.gauss(3.0);
-                let (sx, sy) = (
-                    (fine.w - 1) as f32 / w as f32,
-                    (fine.h - 1) as f32 / h as f32,
-                );
-                d = Plane::new(w, h, |x, y| {
-                    let a = d.at(x, y);
-                    a + (soft.at(x, y) - a) * fine.sample(x as f32 * sx, y as f32 * sy)
-                });
-            }
-            let mut d = resize(&d, pw, ph);
-            if pw > w && fine.v.iter().any(|f| *f < 0.99) {
-                let coarse = resize(&resize(&old, w, h), pw, ph);
-                let (sx, sy) = (
-                    (fine.w - 1) as f32 / pw as f32,
-                    (fine.h - 1) as f32 / ph as f32,
-                );
-                d = Plane::new(pw, ph, |x, y| {
-                    let keep = fine.sample(x as f32 * sx, y as f32 * sy);
-                    d.at(x, y) - (1.0 - keep) * (old.at(x, y) - coarse.at(x, y))
-                });
-            }
-            let mut p = vec![0u8; pw * ph * b];
-            rows(&mut p, pw * b, |y, line| {
-                for (x, o) in line.chunks_exact_mut(b).enumerate() {
-                    let v = (old.at(x, y) + d.at(x, y)).clamp(0.0, max).round();
-                    o.copy_from_slice(&(v as u16).to_le_bytes()[..b]);
-                }
-            });
-            out.extend(p);
-        }
+    ) -> Values {
+        use Bind::Image as I;
+        let map = gpu.upload([fine.w, fine.h, 0], 1, &fine.v);
+        let [a, b] = [0; 2].map(|_| gpu.image(w, h));
+        let out = gpu.values(self.words());
+        let n = groups(w, h);
+        let mut run = gpu.batch();
+        let binds = [I(2, light), I(3, change), I(8, &a)];
+        run.colour("differ", &self.params(), n, &binds);
+        let p = Params {
+            r: 9,
+            coarse: [fine.w as f32, fine.h as f32],
+            cell: Paths::CELL as f32,
+            ..Default::default()
+        };
+        run.run("blur_x", &p, n, &[I(2, &a), I(8, &b)]);
+        let last = gpu.image(w, h);
+        let binds = [Bind::Sampler, I(2, &b), I(3, &a), I(4, &map), I(8, &last)];
+        run.run("soften", &p, n, &binds);
+        let binds = [
+            Bind::Sampler,
+            I(2, &last),
+            I(3, stored),
+            I(4, &map),
+            Bind::Values(6, frame),
+            Bind::Values(7, &out),
+        ];
+        let n = self.words().div_ceil(GROUP);
+        run.colour("add", &self.params(), [n.min(ROW), n.div_ceil(ROW)], &binds);
+        run.submit();
         out
     }
 }
 
+/// Workgroups for a picture.
+fn groups(w: usize, h: usize) -> [usize; 2] {
+    [w.div_ceil(8), h.div_ceil(8)]
+}
+
+/// A frame of the video and the movement during it, if that is known.
+pub struct Frame {
+    pub bytes: Vec<u8>,
+    pub paths: Option<Arc<Paths>>,
+}
+
 /// What is known about one frame.
 struct Known {
-    paths: Paths,
+    paths: Arc<Paths>,
+    frame: Values,
     real: Image,
     wanted: Image,
     near: [Option<Image>; 2],
@@ -448,13 +400,16 @@ impl Repair {
         (self.size.0.div_ceil(2), self.size.1.div_ceil(2))
     }
 
-    /// `at` tells frames apart, `k` is the frame within its shot.
-    fn know(&mut self, warp: &Warp, at: usize, k: usize, frame: &[u8], colour: &Colour) {
+    /// `at` tells frames apart.
+    fn know(&mut self, at: usize, frame: &Frame, colour: &Colour) -> Result<(), String> {
         self.known.retain(|j, _| j.abs_diff(at) <= 2);
         if self.known.contains_key(&at) {
-            return;
+            return Ok(());
         }
-        let paths = warp.paths(k);
+        let paths = frame.paths.clone().ok_or("a frame without movement")?;
+        if !self.gpu.holds(4 * colour.words()) {
+            return Err("the frames are too large for the graphics processor".into());
+        }
         let (gw, gh) = paths.grid;
         let gpu = &self.gpu;
         let image = |v: &[Vec<nalgebra::Vector2<f64>>], depth: usize| {
@@ -466,14 +421,22 @@ impl Repair {
             gpu.upload([gw, gh, depth], 4, &v)
         };
         let (hw, hh) = self.half();
+        let grey = gpu.image(hw, hh);
+        let stored = gpu.values(colour.words());
+        gpu.fill(&stored, &frame.bytes);
+        let mut run = gpu.batch();
+        colour.grey(&mut run, &stored, &grey, (hw, hh));
+        run.submit();
         let known = Known {
+            frame: stored,
             real: image(&paths.real, NODES),
             wanted: image(&paths.wanted, NODES),
             near: [0, 1].map(|d| Some(image(std::slice::from_ref(paths.near[d].as_ref()?), 0))),
-            grey: gpu.upload([hw, hh, 0], 1, &colour.grey(frame, hw, hh).v),
+            grey,
             paths,
         };
         self.known.insert(at, known);
+        Ok(())
     }
 
     fn params(&self, k: &Known) -> Params {
@@ -641,14 +604,12 @@ impl Repair {
     /// frames with different blur tell the exposure.
     pub fn compare(
         &mut self,
-        warp: &Warp,
         at: usize,
-        k: usize,
-        frames: [&[u8]; 2],
+        frames: [&Frame; 2],
         colour: &Colour,
     ) -> Result<Option<Vec<f64>>, String> {
-        self.know(warp, at - 1, k - 1, frames[0], colour);
-        self.know(warp, at, k, frames[1], colour);
+        self.know(at - 1, frames[0], colour)?;
+        self.know(at, frames[1], colour)?;
         let [a, b] = [at - 1, at].map(|j| self.known[&j].paths.length(1.0));
         let weight = ((a - b).abs() / 10.0).min(1.0);
         if weight < 0.2 {
@@ -799,33 +760,36 @@ impl Repair {
         warp: &Warp,
         at: usize,
         k: usize,
-        frames: [Option<&[u8]>; 3],
+        frames: [Option<&Frame>; 3],
         e: [f64; 3],
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Values>, String> {
         let colour = self.colour.clone();
         let Some(frame) = frames[1] else {
             return Ok(None);
         };
-        self.know(warp, at, k, frame, &colour);
-        let wrong = self.known[&at].paths.wrong(e[1]);
+        let paths = frame.paths.clone().ok_or("a frame without movement")?;
+        let wrong = paths.wrong(e[1]);
         let strength = ((wrong - VISIBLE.0) / (VISIBLE.1 - VISIBLE.0)).clamp(0.0, 1.0)
             * warp.support(k).clamp(0.0, 1.0);
         if strength == 0.0 {
             return Ok(None);
         }
-        for d in [0, 2] {
-            if let Some(f) = frames[d] {
-                self.know(warp, at + d - 1, k + d - 1, f, &colour);
+        for (d, f) in frames.iter().enumerate() {
+            if let Some(f) = f {
+                self.know(at + d - 1, f, &colour)?;
             }
         }
-        let blur = self.known[&at].paths.length(e[1]);
+        let blur = paths.length(e[1]);
         let things = self.things(at, e, blur)?;
         let (w, h) = self.size;
-        let light = colour.light(frame, w, h);
-        let change = self.solve(at, e[1], blur, strength, &things, &light)?;
+        let frame = &self.known[&at].frame;
+        let [light, stored] = [0; 2].map(|_| self.gpu.image(w, h));
+        let mut run = self.gpu.batch();
+        colour.light(&mut run, frame, [&light, &stored], (w, h));
+        run.submit();
+        let change = self.solve(at, e[1], blur, strength, &things, &light);
         // Where the steady camera blurs more than the real one did, the finest
         // detail has to go as well.
-        let paths = &self.known[&at].paths;
         let blurs = paths.lengths(e[1]);
         let (gw, gh) = paths.grid;
         let cell = Paths::CELL as f32 / (2 * STEP) as f32;
@@ -835,7 +799,8 @@ impl Repair {
             let sure = things.sure.sample(x as f32 * cell, y as f32 * cell);
             1.0 - strength as f32 * sure * (1.0 - share)
         });
-        Ok(Some(colour.add(frame, &light, &change, (w, h), &fine)))
+        let all = [&light, &stored, &change];
+        Ok(Some(colour.add(&self.gpu, frame, all, (w, h), &fine)))
     }
 
     fn solve(
@@ -845,8 +810,8 @@ impl Repair {
         blur: f64,
         strength: f64,
         things: &Things,
-        light: &[f32],
-    ) -> Result<Vec<f32>, String> {
+        source: &Image,
+    ) -> Image {
         let (gpu, known) = (&self.gpu, &self.known[&at]);
         let (w, h) = self.size;
         let sure = &things.sure;
@@ -882,7 +847,6 @@ impl Repair {
             ..self.params(known)
         };
         let groups = [w.div_ceil(8), h.div_ceil(8)];
-        let source = gpu.upload([w, h, 0], 4, light);
         let new = || gpu.image(w, h);
         let (frame, t, y) = (new(), new(), new());
         let (mut x, z, mut x2) = (new(), new(), new());
@@ -894,14 +858,14 @@ impl Repair {
             gain: SMOOTH,
             ..p
         };
-        run.run("blur_x", &soft, groups, &[I(2, &source), I(8, &t)]);
+        run.run("blur_x", &soft, groups, &[I(2, source), I(8, &t)]);
         run.run(
             "weigh",
             &soft,
             groups,
-            &[I(2, &t), I(3, &source), I(8, &frame)],
+            &[I(2, &t), I(3, source), I(8, &frame)],
         );
-        run.run("copy", &p, groups, &[I(2, &source), I(8, &x), I(9, &z)]);
+        run.run("copy", &p, groups, &[I(2, source), I(8, &x), I(9, &z)]);
         let mut t0 = 1.0f64;
         for _ in 0..ROUNDS {
             let binds = [
@@ -957,8 +921,7 @@ impl Repair {
             r: ((blur + fast.min(20.0)).max(1.6) / 2.0 + 1.0) as i32,
             ..p
         };
-        let out = gpu.values(3 * w * h);
-        let (low, high) = (new(), new());
+        let (out, low, high) = (new(), new(), new());
         let mut run = gpu.batch();
         run.run("range_x", &p, groups, &[I(2, &frame), I(8, &px), I(9, &py)]);
         let binds = [I(2, &px), I(3, &py), I(8, &low), I(9, &high)];
@@ -970,12 +933,13 @@ impl Repair {
             I(4, &map),
             I(6, &known.real),
             I(7, &known.wanted),
-            Bind::Values(10, &out),
+            I(8, &out),
             I(12, &low),
             I(13, &high),
         ];
         run.run("change", &p, groups, &binds);
-        run.read(&out)
+        run.submit();
+        out
     }
 }
 
@@ -1089,45 +1053,80 @@ mod tests {
     }
 
     #[test]
-    fn curves_are_inverse() {
-        for c in [Curve::Gamma, Curve::Pq, Curve::Hlg] {
-            assert!((c.light(1.0) - c.top()).abs() < 1e-2 * c.top());
-            for k in 1..20 {
-                let x = k as f32 / 20.0;
-                assert!((c.stored(c.light(x)) - x).abs() < 2e-3, "{x}");
-            }
-        }
-    }
-
-    #[test]
     fn a_change_of_light_reaches_the_stored_picture() {
-        for (name, transfer) in [("yuv420p", None), ("yuv422p10le", Some("arib-std-b67"))] {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        for (name, transfer) in [
+            ("yuv420p", None),
+            ("yuv422p10le", Some("arib-std-b67")),
+            ("yuv420p10le", Some("smpte2084")),
+        ] {
             let c = Colour::of(&info(name, transfer), false);
-            let level = 1u16 << (c.format.bits - 8);
-            let one = |v: u16| v.to_le_bytes()[..c.format.bytes()].to_vec();
+            let (level, wide) = (1u16 << (c.format.bits - 8), c.format.bytes());
+            let one = |v: u16| v.to_le_bytes()[..wide].to_vec();
             let p = c.format.planes(32, 16);
             let mut frame = one(100 * level).repeat(p[0].0 * p[0].1);
             frame.extend(one(110 * level).repeat(p[1].0 * p[1].1));
             frame.extend(one(150 * level).repeat(p[2].0 * p[2].1));
             let all = Plane::new(2, 2, |_, _| 1.0);
+            let stored = gpu.values(c.words());
+            gpu.fill(&stored, &frame);
+            // Light of grey of the same luma, by the standards.
+            let l = (100.0 * level as f64 - c.low as f64) / c.luma as f64;
+            let grey = match c.curve {
+                Curve::Gamma => l.powf(2.2),
+                Curve::Hlg => l * l / 3.0,
+                Curve::Pq => {
+                    let p = l.powf(1.0 / 78.84375);
+                    let q = (p - 0.8359375) / (18.8515625 - 18.6875 * p);
+                    10.0 * q.powf(1.0 / 0.1593017578125)
+                }
+            } as f32;
             for (w, h) in [(32, 16), (16, 8)] {
-                let light = c.light(&frame, w, h);
-                assert_eq!(
-                    c.add(&frame, &light, &vec![0.0; 3 * w * h], (w, h), &all),
-                    frame
+                let [light, small] = [0; 2].map(|_| gpu.image(w, h));
+                let mut run = gpu.batch();
+                c.light(&mut run, &stored, [&light, &small], (w, h));
+                let seen = gpu.values(2 * w * h);
+                let p = Params::default();
+                let binds = [Bind::Image(2, &light), Bind::Values(10, &seen)];
+                run.run("dump", &p, groups(w, h), &binds);
+                let seen = run.read(&seen).unwrap();
+                // Red and green of the frame; blue follows from the luma.
+                let add = |change: [f32; 3]| {
+                    let change: Vec<f32> = (0..w * h)
+                        .flat_map(|_| [change[0], change[1], change[2], 0.0])
+                        .collect();
+                    let change = gpu.upload([w, h, 0], 4, &change);
+                    let out = c.add(&gpu, &stored, [&light, &small, &change], (w, h), &all);
+                    let stage = gpu.stage(c.words());
+                    let run = gpu.batch();
+                    run.fetch(&out, &stage, |b| b[..frame.len()].to_vec())
+                        .unwrap()
+                };
+                assert_eq!(add([0.0; 3]), frame);
+                let out = add([grey - seen[0], grey - seen[1], 0.0]);
+                let v = |k: usize| {
+                    let b = &out[k * wide..][..wide];
+                    b.iter().rev().fold(0, |s, x| s * 256 + *x as i32)
+                };
+                // Red and green are now the grey, blue is as before.
+                let n = c.format.planes(32, 16);
+                let (y, u, r) = (
+                    v(0),
+                    v(n[0].0 * n[0].1),
+                    v(n[0].0 * n[0].1 + n[1].0 * n[1].1),
                 );
-                // Towards grey of the same stored luma.
-                let l = (100.0 * level as f32 - c.low) / c.luma;
-                let grey = c.curve.light(l);
-                let change: Vec<f32> = light
-                    .chunks(4)
-                    .flat_map(|p| [grey - p[0], grey - p[1], grey - p[2]])
-                    .collect();
-                let out = c.add(&frame, &light, &change, (w, h), &all);
-                for (k, want) in [(0, 100), (1, 128), (2, 128)] {
-                    let v = c.plane(&out, k).v;
-                    let off = |v: &f32| (v - want as f32 * level as f32).abs();
-                    assert!(v.iter().all(|v| off(v) <= 1.0), "{name} {k} {}", v[0]);
+                let k = level as i32;
+                let blue = 2.0 * (1.0 - c.kb) * (-18.0 * k as f32) / c.chroma;
+                let luma = c.kb * blue;
+                let want = [
+                    100.0 * k as f32 + luma * c.luma,
+                    128.0 * k as f32 + (blue - luma) / (2.0 * (1.0 - c.kb)) * c.chroma,
+                    128.0 * k as f32 - luma / (2.0 * (1.0 - c.kr)) * c.chroma,
+                ];
+                for (v, want) in [y, u, r].iter().zip(want) {
+                    assert!((*v as f32 - want).abs() <= 1.5, "{name} {v} {want}");
                 }
             }
         }

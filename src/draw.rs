@@ -4,6 +4,13 @@ use crate::video::Format;
 use crate::warp::Warp;
 use std::rc::Rc;
 
+/// A frame to draw, in main memory or on the graphics processor.
+#[derive(Clone, Copy)]
+pub enum Picture<'a> {
+    Bytes(&'a [u8]),
+    Ready(&'a Values),
+}
+
 /// Draws the output frames.
 pub struct Painter {
     gpu: Option<Rc<Gpu>>,
@@ -21,8 +28,8 @@ struct Memory {
 }
 
 /// Invocations of a workgroup, and workgroups in a row.
-const GROUP: usize = 64;
-const ROW: usize = 1024;
+pub(crate) const GROUP: usize = 64;
+pub(crate) const ROW: usize = 1024;
 
 impl Painter {
     pub fn new(gpu: Option<Rc<Gpu>>) -> Self {
@@ -35,22 +42,24 @@ impl Painter {
         &mut self,
         warp: &Warp,
         i: usize,
-        src: &[u8],
+        src: Picture,
         f: &Format,
         full: bool,
         (w, h): (usize, usize),
         canvas: (usize, usize),
     ) -> Result<Vec<u8>, String> {
         let bytes = f.bytes();
-        let gpu = match &self.gpu {
-            Some(g) if g.holds(src.len() + 4) => g,
-            _ => return Ok(warp.render(i, src, f, full, (w, h), canvas)),
+        let gpu = match (&self.gpu, src) {
+            (Some(g), Picture::Bytes(b)) if g.holds(b.len() + 4) => g,
+            (Some(g), Picture::Ready(_)) => g,
+            (_, Picture::Bytes(b)) => return Ok(warp.render(i, b, f, full, (w, h), canvas)),
+            (None, Picture::Ready(_)) => return Err("no graphics processor".into()),
         };
         let (map, grid) = warp.mesh(i);
         let from = f.planes(w, h);
         let to = f.planes(canvas.0, canvas.1);
         let words = to.map(|p| (p.0 * p.1 * bytes).div_ceil(4));
-        let size = [src.len(), words.iter().sum(), map.len()];
+        let size = [f.size(w, h), words.iter().sum(), map.len()];
         if self.memory.as_ref().is_none_or(|m| m.size != size) {
             self.memory = Some(Memory {
                 size,
@@ -61,7 +70,13 @@ impl Painter {
             });
         }
         let m = self.memory.as_ref().unwrap();
-        gpu.fill(&m.src, src);
+        let src = match src {
+            Picture::Bytes(b) => {
+                gpu.fill(&m.src, b);
+                &m.src
+            }
+            Picture::Ready(v) => v,
+        };
         let map: Vec<u8> = map
             .iter()
             .flat_map(|p| [p.x as f32, p.y as f32])
@@ -111,7 +126,7 @@ impl Painter {
                 .collect();
             let groups = words[k].div_ceil(GROUP);
             let binds = [
-                Bind::Values(1, &m.src),
+                Bind::Values(1, src),
                 Bind::Values(2, &m.map),
                 Bind::Values(3, &m.out),
             ];
@@ -214,7 +229,8 @@ mod tests {
                     .collect();
                 for i in [3, 11] {
                     let a = warp.render(i, &src, &f, false, (w, h), canvas);
-                    let b = painter.paint(&warp, i, &src, &f, false, (w, h), canvas);
+                    let b =
+                        painter.paint(&warp, i, Picture::Bytes(&src), &f, false, (w, h), canvas);
                     let b = b.unwrap();
                     assert_eq!(a.len(), b.len());
                     let v = |b: &[u8]| b.iter().rev().fold(0, |s, x| s * 256 + *x as i32);

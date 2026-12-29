@@ -5,8 +5,9 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use tebure::blur::{Colour, Repair, sequence};
-use tebure::draw::Painter;
+use std::sync::{Arc, mpsc};
+use tebure::blur::{Colour, Frame, Repair, sequence};
+use tebure::draw::{Painter, Picture};
 use tebure::gpu::Gpu;
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
 use tebure::video::{Codec, Format, Info, Reader, Sink, Span, Writer, probe};
@@ -809,6 +810,43 @@ fn full_range(info: &Info) -> bool {
     info.range.as_deref() == Some("pc") || info.format.name.starts_with("yuvj")
 }
 
+/// Frames waiting between two threads.
+const WAITING: usize = 3;
+
+/// Reads frames, and on wish works out the movement during them, in threads of
+/// their own. They end when the receiver is gone.
+fn ahead<'a>(
+    sc: &'a std::thread::Scope<'a, '_>,
+    mut r: Reader,
+    m: &'a MotionFile,
+    plan: &'a Plan,
+    movement: bool,
+) -> mpsc::Receiver<Result<Frame, String>> {
+    let (send, read) = mpsc::sync_channel(WAITING);
+    sc.spawn(move || {
+        while let Some(f) = r.frame().transpose()
+            && send.send(f).is_ok()
+        {}
+    });
+    let (send, ready) = mpsc::sync_channel(WAITING);
+    sc.spawn(move || {
+        for (i, f) in read.iter().enumerate() {
+            let paths = || {
+                let (warp, k) = plan.at(m, i);
+                Some(Arc::new(warp?.paths(k)))
+            };
+            let f = f.map(|bytes| Frame {
+                bytes,
+                paths: (movement && i < m.times.len()).then(paths).flatten(),
+            });
+            if send.send(f).is_err() {
+                break;
+            }
+        }
+    });
+    ready
+}
+
 /// Exposure of every frame as a share of the frame time.
 fn exposures(
     input: &Path,
@@ -829,26 +867,27 @@ fn exposures(
     };
     let format = Format::holding(name).unwrap();
     let colour = colour.stored_as(&format, size);
-    let mut r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
+    let r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
     let say = progress();
     let n = m.times.len();
     let mut evidence = Vec::new();
-    let mut last: Option<Vec<u8>> = None;
-    while let Some(f) = r.frame().map_err(Fail::Input)? {
-        let i = evidence.len();
-        if i == n {
-            break;
+    std::thread::scope(|sc| {
+        let frames = ahead(sc, r, m, plan, true);
+        let mut last: Option<Frame> = None;
+        for f in frames.iter().take(n) {
+            let f = f.map_err(Fail::Input)?;
+            let i = evidence.len();
+            evidence.push(match (&f.paths, &last) {
+                (Some(_), Some(l)) if plan.at(m, i).1 > 0 => {
+                    repair.compare(i, [l, &f], &colour).map_err(Fail::Output)?
+                }
+                _ => None,
+            });
+            last = Some(f);
+            say("measured frames", i + 1, n);
         }
-        let (warp, k) = plan.at(m, i);
-        evidence.push(match (warp, &last) {
-            (Some(w), Some(l)) if k > 0 => repair
-                .compare(w, i, k, [l, &f], &colour)
-                .map_err(Fail::Output)?,
-            _ => None,
-        });
-        last = Some(f);
-        say("measured frames", i + 1, n);
-    }
+        Ok(())
+    })?;
     evidence.resize(n, None);
     Ok(m.shots
         .iter()
@@ -884,51 +923,69 @@ fn render(
         exposure = exposures(input, info, m, &plan, &mut r, &colour)?;
         repair = Some(r);
     }
-    let mut r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
+    let r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
     let mut w = sink.create(&file.temp, &m.times).map_err(Fail::Output)?;
     let say = progress();
     let n = m.times.len();
     let (mut i, mut repaired) = (0, 0);
-    let mut before: Option<Vec<u8>> = None;
-    let mut now = r.frame().map_err(Fail::Input)?;
-    while let Some(mut f) = now {
-        if i == n {
-            return Err(Fail::Input(
-                "the video has more frames than were analyzed".into(),
-            ));
-        }
-        let (warp, k) = plan.at(m, i);
-        let after = r.frame().map_err(Fail::Input)?;
-        let mut kept = None;
-        if let (Some(q), Some(w)) = (&mut repair, warp) {
-            let near = [
-                before.as_deref().filter(|_| k > 0),
-                Some(&f[..]),
-                after.as_deref().filter(|_| k + 1 < w.frames()),
-            ];
-            let e = [i.saturating_sub(1), i, (i + 1).min(n - 1)].map(|j| exposure[j]);
-            if let Some(g) = q.frame(w, i, k, near, e).map_err(Fail::Output)? {
-                kept = Some(std::mem::replace(&mut f, g));
-                repaired += 1;
+    let w = std::thread::scope(|sc| {
+        let frames = ahead(sc, r, m, &plan, repair.is_some());
+        let (send, drawn) = mpsc::sync_channel::<Vec<u8>>(WAITING);
+        let writer = sc.spawn(move || {
+            for f in drawn {
+                w.write(&f)?;
             }
+            Ok(w)
+        });
+        let mut before: Option<Frame> = None;
+        let mut now = frames.recv().ok().transpose().map_err(Fail::Input)?;
+        while let Some(f) = now {
+            if i == n {
+                return Err(Fail::Input(
+                    "the video has more frames than were analyzed".into(),
+                ));
+            }
+            let (warp, k) = plan.at(m, i);
+            let after = frames.recv().ok().transpose().map_err(Fail::Input)?;
+            let mut better = None;
+            if let (Some(q), Some(w)) = (&mut repair, warp) {
+                let near = [
+                    before.as_ref().filter(|_| k > 0),
+                    Some(&f),
+                    after.as_ref().filter(|_| k + 1 < w.frames()),
+                ];
+                let e = [i.saturating_sub(1), i, (i + 1).min(n - 1)].map(|j| exposure[j]);
+                better = q.frame(w, i, k, near, e).map_err(Fail::Output)?;
+                repaired += better.is_some() as usize;
+            }
+            let picture = match &better {
+                Some(v) => Picture::Ready(v),
+                None => Picture::Bytes(&f.bytes),
+            };
+            let g = match warp {
+                Some(w) => painter
+                    .paint(w, k, picture, &info.format, full, size, sink.size)
+                    .map_err(Fail::Output)?,
+                None => cut_out(&f.bytes, &info.format, size, sink.size),
+            };
+            if send.send(g).is_err() {
+                // The writer has failed and tells why.
+                break;
+            }
+            before = Some(f);
+            now = after;
+            i += 1;
+            say("rendered frames", i, n);
         }
-        let g = match warp {
-            Some(w) => painter
-                .paint(w, k, &f, &info.format, full, size, sink.size)
-                .map_err(Fail::Output)?,
-            None => cut_out(&f, &info.format, size, sink.size),
-        };
-        w.write(&g).map_err(Fail::Output)?;
-        before = Some(kept.unwrap_or(f));
-        now = after;
-        i += 1;
-        say("rendered frames", i, n);
-    }
-    if i != n {
-        return Err(Fail::Input(format!(
-            "read {i} frames but {n} were analyzed"
-        )));
-    }
+        drop(send);
+        let w = writer.join().unwrap().map_err(Fail::Output)?;
+        if i != n {
+            return Err(Fail::Input(format!(
+                "read {i} frames but {n} were analyzed"
+            )));
+        }
+        Ok(w)
+    })?;
     w.finish().map_err(Fail::Output)?;
     let (ow, oh) = e.size.unwrap_or(size);
     let mut notes = Vec::new();
@@ -1186,7 +1243,7 @@ fn one_preview(
     let (warp, k) = plan.at(m, i);
     let left = match warp {
         _ if layout == Layout::Source => None,
-        Some(q) => Some(painter.paint(q, k, f, format, full, (w, h), (w, h))?),
+        Some(q) => Some(painter.paint(q, k, Picture::Bytes(f), format, full, (w, h), (w, h))?),
         None => Some(f.to_vec()),
     };
     if layout == Layout::Stabilized {
