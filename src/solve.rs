@@ -4,7 +4,7 @@
 //! with inverse depth per track. Points are eliminated (Schur complement); the
 //! remaining pose system is banded because a track spans few frames.
 use crate::lens::Lens;
-use crate::so3::{M3, V3, exp, jr, jr_inv, log, skew};
+use crate::so3::{M3, V3, exp, jr, jr_inv, log, skew, turn};
 use nalgebra::{Matrix3x2, SMatrix, Vector2};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -170,9 +170,17 @@ impl State {
     fn error(&self, seg: &[Segment], j: usize, o: &Obs, height: f64) -> Vector2<f64> {
         let n = self.r.len();
         let u = o.frame as f64 + self.readout * (o.p.y / height - 0.5);
-        let (r, c) = pose(seg, &self.r, &self.c, u.clamp(0.0, (n - 1) as f64));
+        let u = u.clamp(0.0, (n - 1) as f64);
+        let b = u.floor() as usize;
+        let w = spline(u - b as f64).0;
+        let (mut psi, mut c) = (V3::zeros(), V3::zeros());
+        for (o, w) in w.iter().enumerate() {
+            psi += seg[b].phi[o] * *w;
+            c += self.c[(b + o).saturating_sub(1).min(n - 1)] * *w;
+        }
         let pt = &self.pts[j];
-        let ray = r.tr_mul(&(pt.dir - (c - pt.anchor) * pt.lr.exp()));
+        let x = self.r[b].tr_mul(&(pt.dir - (c - pt.anchor) * pt.lr.exp()));
+        let ray = turn(&-psi, &x);
         self.lens.point(&ray) - o.p
     }
 
@@ -482,6 +490,9 @@ struct Reduced {
     l: M3,
 }
 
+/// Columns of the derivatives by four poses, the globals and the error.
+const SEEN: usize = 4 * 6 + RIGHT;
+
 /// Normal equations of some of the tracks. A row of `h` has the entries of its
 /// frame and the three before.
 #[derive(Default)]
@@ -491,6 +502,41 @@ struct Normal {
     corner: SMatrix<f64, RIGHT, RIGHT>,
     tracks: Vec<Reduced>,
     z: Vec<f64>,
+    /// Two weighted rows of derivatives per observation, by its last knot.
+    seen: Vec<Vec<[f64; SEEN]>>,
+}
+
+impl Normal {
+    /// Add the products of the derivatives in `seen`.
+    fn sum(&mut self, dof: usize) {
+        for (last, seen) in self.seen.iter().enumerate() {
+            let j = seen.as_flattened();
+            // Minus the sum of all products.
+            let mut p = [[0.0; SEEN]; SEEN];
+            let size = (SEEN, seen.len(), SEEN);
+            subtract(p.as_flattened_mut(), SEEN, size, (j, 1, SEEN), (j, SEEN, 1));
+            let (poses, globals) = p.split_at(4 * 6);
+            for (r, p) in poses[..4 * dof]
+                .iter()
+                .enumerate()
+                .skip(3usize.saturating_sub(last) * dof)
+            {
+                // Its frame is the last block of the row of `h`.
+                let (k, used) = ((last * dof + r) - 3 * dof, (r / dof + 1) * dof);
+                let row = &mut self.h[(k + 1) * 4 * dof - used..][..used];
+                row.iter_mut().zip(p).for_each(|(h, p)| *h -= p);
+                self.right[k]
+                    .iter_mut()
+                    .zip(&p[4 * 6..])
+                    .for_each(|(h, p)| *h -= p);
+            }
+            for (a, p) in globals.iter().enumerate() {
+                for (b, p) in p[4 * 6..].iter().enumerate() {
+                    self.corner[(a, b)] -= p;
+                }
+            }
+        }
+    }
 }
 
 /// Memory kept from step to step: getting it from the system takes longer than
@@ -661,6 +707,8 @@ impl Problem<'_> {
             sys.corner.fill(0.0);
             sys.tracks.clear();
             sys.z.clear();
+            sys.seen.resize(n, Vec::new());
+            sys.seen.iter_mut().for_each(Vec::clear);
             for &j in act.iter().skip(t).step_by(threads()) {
                 if self.translation {
                     self.eliminate::<6>(s, &seg, j, lambda, sys);
@@ -668,6 +716,7 @@ impl Problem<'_> {
                     self.eliminate::<3>(s, &seg, j, lambda, sys);
                 }
             }
+            sys.sum(dof);
         });
         let mut parts: Vec<_> = work.parts.iter().map(|p| p.lock().unwrap()).collect();
         let sys = &mut *parts[0];
@@ -905,9 +954,6 @@ impl Problem<'_> {
                 std::array::from_fn(|g| if g < GLOBALS { q.glob[(y, g)] } else { -q.e[y] })
             });
             for a in 0..RIGHT {
-                for b in 0..RIGHT {
-                    sys.corner[(a, b)] += (gx[a] * gx[b] + gy[a] * gy[b]) * wt;
-                }
                 for c in 0..3 {
                     z[c * len + m + a] += (gx[a] * q.pt[(0, c)] + gy[a] * q.pt[(1, c)]) * wt;
                 }
@@ -932,21 +978,17 @@ impl Problem<'_> {
                         z[r] += px[a][r] * x + py[a][r] * y;
                     }
                 }
-                let rows = sys.h[f * D * 4 * D..][..D * 4 * D].chunks_exact_mut(4 * D);
-                let right = &mut sys.right[f * D..][..D];
-                for ((r, row), right) in rows.enumerate().zip(right) {
-                    let (x, y) = (px[a][r] * wt, py[a][r] * wt);
-                    for g in 0..RIGHT {
-                        right[g] += x * gx[g] + y * gy[g];
-                    }
-                    // The last column block is the frame of the row.
-                    let row = &mut row.as_chunks_mut::<D>().0[3 - a..];
-                    for ((h, px), py) in row.iter_mut().zip(&px).zip(&py) {
-                        for k in 0..D {
-                            h[k] += x * px[k] + y * py[k];
-                        }
-                    }
+            }
+            let root = wt.sqrt();
+            for (p, g) in [(&px, &gx), (&py, &gy)] {
+                let mut row = [0.0; SEEN];
+                for (x, p) in row.iter_mut().zip(p.as_flattened()) {
+                    *x = p * root;
                 }
+                for (x, g) in row[4 * 6..].iter_mut().zip(g) {
+                    *x = g * root;
+                }
+                sys.seen[last].push(row);
             }
         }
         v[(2, 2)] += P_DEPTH * P_DEPTH;
