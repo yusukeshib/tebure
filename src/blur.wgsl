@@ -74,6 +74,31 @@ fn load(p: texture_2d<f32>, at: vec2i) -> vec4f {
     return textureLoad(p, clamp(at, vec2i(0), vec2i(textureDimensions(p)) - 1), 0);
 }
 
+// The ways of the light to a pixel, camera and things together, on the nodes of
+// the map of things: one map below the other for every light sample. In xy from
+// the pixel to where its light comes from, in zw the reverse: from where the
+// light comes to the pixel.
+@group(0) @binding(21) var ways: texture_2d<f32>;
+
+fn way(at: vec2f, k: i32) -> vec4f {
+    let node = clamp(at / u.cell, vec2f(0.0), u.coarse - 1.0);
+    let place = node + vec2f(0.5, 0.5 + f32(k) * u.coarse.y);
+    return textureSampleLevel(ways, s, place / (u.coarse * vec2f(1.0, f32(u.n))), 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn trace(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if (any(q >= dims())) { return; }
+    let h = i32(u.coarse.y);
+    let t = time(q.y / h, u.e);
+    let p = vec2f(vec2i(q.x, q.y % h)) * u.cell;
+    var m = along(path, p, t) - things(p).xy * t;
+    let v = m;
+    for (var i = 0; i < 4; i++) { m = along(path, p - m, t) - things(p - m).xy * t; }
+    textureStore(o, q, vec4f(v, m));
+}
+
 // Two pictures for measuring: this frame with the camera blur of its neighbour,
 // and the neighbour laid on it by the camera path with the blur of this frame.
 @compute @workgroup_size(8, 8)
@@ -242,13 +267,29 @@ fn weigh(@builtin(global_invocation_id) id: vec3u) {
     textureStore(o, q, vec4f(load(b, q).rgb, 2.2 * pow(m, 1.0 - 1.0 / 2.2)));
 }
 
-fn exposed(p: texture_2d<f32>, at: vec2f, own: vec2f) -> vec3f {
+// Samplers know only 256 places between two pixels. That is too coarse for `back`
+// to be the exact reverse.
+fn between(p: texture_2d<f32>, at: vec2f) -> vec3f {
+    let q = vec2i(floor(at));
+    let f = at - floor(at);
+    return mix(mix(load(p, q).rgb, load(p, q + vec2i(1, 0)).rgb, f.x),
+        mix(load(p, q + vec2i(0, 1)).rgb, load(p, q + vec2i(1, 1)).rgb, f.x), f.y);
+}
+
+// The light of the picture on the way to a pixel; w is 1 if the whole way is
+// inside the picture. A way may leave it and come back.
+fn exposed(p: texture_2d<f32>, at: vec2f) -> vec4f {
     var v = vec3f(0.0);
+    var low = at;
+    var high = at;
     for (var k = 0; k < u.n; k++) {
-        let t = time(k, u.e);
-        v += look(p, at + along(path, at, t) - own * t).rgb;
+        let q = at + way(at, k).xy;
+        low = min(low, q);
+        high = max(high, q);
+        v += between(p, q);
     }
-    return v / f32(u.n);
+    let inside = all(low >= vec2f(0.0)) && all(high <= u.size - 1.0);
+    return vec4f(v / f32(u.n), select(0.0, 1.0, inside));
 }
 
 // Which channels of a frame reached the brightest value it can store: the
@@ -296,6 +337,8 @@ fn pixel(q: vec2i) -> u32 {
 }
 
 var<workgroup> shares: array<vec4f, 64>;
+var<workgroup> sums: array<vec4f, 256>;
+var<workgroup> products: array<f32, 64>;
 
 fn gather(i: u32, wid: vec3u, v: vec4f) {
     shares[i] = v;
@@ -307,14 +350,24 @@ fn gather(i: u32, wid: vec3u, v: vec4f) {
     }
 }
 
+fn dots(i: u32, wid: vec3u, v: f32) {
+    products[i] = v;
+    workgroupBarrier();
+    if (i == 0u) {
+        var t = 0.0;
+        for (var k = 0; k < 64; k++) { t += products[k]; }
+        parts[wid.y * ((u32(u.size.x) + 7u) / 8u) + wid.x] = vec4f(t, 0.0, 0.0, 0.0);
+    }
+}
+
 fn total(i: u32) -> vec4f {
     var t = vec4f(0.0);
-    for (var k = i; k < arrayLength(&parts); k += 64u) { t += parts[k]; }
-    shares[i] = t;
+    for (var k = i; k < arrayLength(&parts); k += 256u) { t += parts[k]; }
+    sums[i] = t;
     workgroupBarrier();
     t = vec4f(0.0);
     if (i == 0u) {
-        for (var k = 0; k < 64; k++) { t += shares[k]; }
+        for (var k = 0; k < 256; k++) { t += sums[k]; }
     }
     return t;
 }
@@ -335,21 +388,20 @@ fn open(@builtin(global_invocation_id) id: vec3u) {
     firm[pixel(q)] = state.scale * LEVELS / (mean * f.w * f.w);
 }
 
-// What the exposure of the scene `a` leaves unexplained in the frame `b`.
-fn unexplained(q: vec2i, own: vec2f) -> vec3f {
+// What the exposure of the scene `a` leaves unexplained in the frame `b`; w as
+// in `exposed`.
+fn unexplained(q: vec2i) -> vec4f {
     let f = textureLoad(b, q, 0).rgb;
-    let v = f - exposed(a, vec2f(q), own);
-    return select(v, max(v, vec3f(0.0)), clipped(f));
+    let e = exposed(a, vec2f(q));
+    let v = f - e.rgb;
+    return vec4f(select(v, max(v, vec3f(0.0)), clipped(f)), e.w);
 }
 
-// Weight of a pixel of the frame `b`. What was outside the picture is not known.
+// Weight of a pixel of the frame `b` whose whole way is inside the picture. What
+// was outside is not known.
 fn weight(q: vec2i) -> vec3f {
-    let p = vec2f(q);
-    let m = source(p, -0.5 * u.e);
-    let n = source(p, 0.5 * u.e);
-    if (any(min(m, n) < vec2f(0.0)) || any(max(m, n) > u.size - 1.0)) { return vec3f(0.0); }
     let k = textureLoad(b, q, 0).w;
-    return things(p).z * state.scale / (state.error * k * k);
+    return things(vec2f(q)).z * state.scale / (state.error * k * k);
 }
 
 // The same, weighed.
@@ -357,31 +409,27 @@ fn weight(q: vec2i) -> vec3f {
 fn residual(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
-    let v = unexplained(q, things(vec2f(q)).xy) * TURN;
-    textureStore(o, q, vec4f(weight(q) * v, 0.0));
+    let v = unexplained(q);
+    let w = v.w * weight(q);
+    textureStore(o, q, vec4f(w * (v.rgb * TURN), w.z * state.error.z));
 }
 
-// Where the light of a pixel comes from at a time.
-fn source(p: vec2f, t: f32) -> vec2f {
-    return p + along(path, p, t) - things(p).xy * t;
-}
-
-// `a` spread back along the paths: the exact reverse of `exposed`, or the search
+// `a` spread back along the ways: the exact reverse of `exposed`, or the search
 // for the mean does not end. Every pixel has its own way, so the ones that
 // read this place are looked for.
-fn back(p: vec2f) -> vec3f {
+fn back(p: vec2f) -> vec4f {
     let n = vec2i(u.size);
-    var v = vec3f(0.0);
+    var v = vec4f(0.0);
     for (var k = 0; k < u.n; k++) {
-        let t = time(k, u.e);
-        var q = p;
-        for (var i = 0; i < 3; i++) { q = p - (source(q, t) - q); }
-        let first = vec2i(floor(q));
+        var q = p - way(p, k).zw;
+        q = p - way(q, k).xy;
+        let j = vec2i(floor(q));
         for (var i = 0; i < 4; i++) {
-            let j = first + vec2i(i & 1, i >> 1u);
-            if (any(j < vec2i(0)) || any(j >= n)) { continue; }
-            let w = max(1.0 - abs(source(vec2f(j), t) - p), vec2f(0.0));
-            v += w.x * w.y * textureLoad(a, j, 0).rgb;
+            let h = j + vec2i(i & 1, i >> 1u);
+            if (any(h < vec2i(0)) || any(h >= n)) { continue; }
+            let at = vec2f(h);
+            let w = max(1.0 - abs(at - p + way(at, k).xy), vec2f(0.0));
+            v += w.x * w.y * textureLoad(a, h, 0);
         }
     }
     return v / f32(u.n);
@@ -390,6 +438,22 @@ fn back(p: vec2f) -> vec3f {
 fn allowed(v: vec3f, free: f32) -> vec3f {
     let f = u32(free);
     return (vec3f(vec3u(f, f >> 1u, f >> 2u) & vec3u(1u)) * (TURN * v)) * TURN;
+}
+
+// The step `x` with `d * x = r` for each axis, among those that leave the
+// channels which must not change.
+fn solved(r: vec3f, d: vec3f, free: f32) -> vec3f {
+    let f = u32(free);
+    let count = countOneBits(f);
+    if (count == 0u) { return vec3f(0.0); }
+    if (count == 3u) { return r / d; }
+    let turn = transpose(TURN);
+    if (count == 1u) {
+        let t = turn[firstTrailingBit(f)];
+        return t * dot(t, r) / dot(t, d * t);
+    }
+    let t = turn[firstTrailingBit(~f)];
+    return (r - t * dot(t, r / d) / dot(t, t / d)) / d;
 }
 
 // Weights of the differences to the pixels before and after.
@@ -405,7 +469,7 @@ fn ties(q: vec2i) -> vec4f {
 }
 
 // The equations for the mean at the present scene, `a` its weighed residual,
-// `b` the frame. `u.gain` is the diagonal of the blur and its reverse. Light is
+// `u.gain` is the diagonal of the blur and its reverse. Light is
 // never negative: channels at zero that would go lower stay there.
 @compute @workgroup_size(8, 8)
 fn begin(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) i: u32,
@@ -423,21 +487,23 @@ fn begin(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
         if (w.y > 0.0) { g += w.y * (scene[j + 1u].xyz - x); }
         if (w.z > 0.0) { g += w.z * (scene[j - n].xyz - x); }
         if (w.w > 0.0) { g += w.w * (scene[j + n].xyz - x); }
-        g = back(p) + g / SHAPE;
+        // Not the weight of this pixel but of those that read it.
+        let e = back(p);
+        g = e.xyz + g / SHAPE;
         let low = (TURN * x <= vec3f(1e-7)) & (TURN * g < vec3f(0.0));
         let free = dot(select(vec3f(1.0), vec3f(0.0), low), vec3f(1.0, 2.0, 4.0));
-        let d = weight(q) * u.gain + (w.x + w.y + w.z + w.w) / SHAPE;
+        let d = max(e.w, 0.0) / state.error * u.gain + (w.x + w.y + w.z + w.w) / SHAPE;
         let r = allowed(g, free);
-        let z = allowed(r / d, free);
+        let z = solved(r, d, free);
         heavy[j] = vec4f(d, free);
         rest[j] = vec4f(r, 0.0);
         textureStore(o, q, vec4f(z, 0.0));
         sum = dot(r, z);
     }
-    gather(i, wid, vec4f(sum, 0.0, 0.0, 0.0));
+    dots(i, wid, sum);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn first(@builtin(local_invocation_index) i: u32) {
     let t = total(i).x;
     if (i == 0u) { state.left = t; }
@@ -448,9 +514,8 @@ fn first(@builtin(local_invocation_index) i: u32) {
 fn seen(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
-    var v = weight(q);
-    if (v.z > 0.0) { v *= exposed(a, vec2f(q), things(vec2f(q)).xy); }
-    textureStore(o, q, vec4f(v, 0.0));
+    let v = exposed(a, vec2f(q));
+    textureStore(o, q, vec4f(v.w * weight(q) * v.rgb, 0.0));
 }
 
 // The equations applied to the direction `d`, `a` is its exposure.
@@ -464,14 +529,14 @@ fn press(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
         let x = load(d, q).rgb;
         let g = w.x * (x - load(d, q - vec2i(1, 0)).rgb) + w.y * (x - load(d, q + vec2i(1, 0)).rgb)
             + w.z * (x - load(d, q - vec2i(0, 1)).rgb) + w.w * (x - load(d, q + vec2i(0, 1)).rgb);
-        let v = back(vec2f(q)) + g / SHAPE;
+        let v = back(vec2f(q)).xyz + g / SHAPE;
         pressed[pixel(q)] = vec4f(v, 0.0);
         sum = dot(x, v);
     }
-    gather(i, wid, vec4f(sum, 0.0, 0.0, 0.0));
+    dots(i, wid, sum);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn far(@builtin(local_invocation_index) i: u32) {
     let t = total(i).x;
     if (i == 0u) { state.stride = ratio(state.left, t); }
@@ -489,12 +554,12 @@ fn stride(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
         scene[j] = vec4f(scene[j].xyz + state.stride * load(a, q).rgb, 0.0);
         let r = rest[j].xyz - state.stride * allowed(pressed[j].xyz, h.w);
         rest[j] = vec4f(r, 0.0);
-        sum = dot(r, allowed(r / h.xyz, h.w));
+        sum = dot(r, solved(r, h.xyz, h.w));
     }
-    gather(i, wid, vec4f(sum, 0.0, 0.0, 0.0));
+    dots(i, wid, sum);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn bend(@builtin(local_invocation_index) i: u32) {
     let t = total(i).x;
     if (i == 0u) {
@@ -509,7 +574,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
     let j = pixel(q);
-    let z = allowed(rest[j].xyz / heavy[j].xyz, heavy[j].w);
+    let z = solved(rest[j].xyz, heavy[j].xyz, heavy[j].w);
     textureStore(o, q, vec4f(z + state.bend * load(a, q).rgb, 0.0));
 }
 
@@ -543,16 +608,18 @@ fn error(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
         let p = vec2f(q);
         let g = things(p);
         let f = textureLoad(b, q, 0);
-        if (weight(q).z > 0.0 && !any(clipped(f.rgb))) {
-            let v = unexplained(q, g.xy) * TURN;
+        let v = unexplained(q);
+        let sure = v.w * things(vec2f(q)).z;
+        if (sure > 0.0 && !any(clipped(f.rgb))) {
+            let y = v.rgb * TURN;
             let unsure = u.gain * state.scale / heavy[pixel(q)].xyz;
-            sum = g.z * vec4f((v * v + unsure) / (f.w * f.w), 1.0);
+            sum = sure * vec4f((y * y + unsure) / (f.w * f.w), 1.0);
         }
     }
     gather(i, wid, sum);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn noise(@builtin(local_invocation_index) i: u32) {
     let t = total(i);
     if (i == 0u && t.w > 0.0) {
@@ -646,7 +713,7 @@ fn change(@builtin(global_invocation_id) id: vec3u) {
             v += sharp(a, p + e - own * t);
         }
         let f = textureLoad(b, q, 0).rgb;
-        let seen = exposed(a, p, g.xy);
+        let seen = exposed(a, p).rgb;
         // The error of the frame is one of stored values and moves along as such.
         let stored = tone(v / f32(u.n)) + tone(f) - tone(select(seen, min(seen, f), clipped(f)));
         v = g.w * (pow(max(stored, vec3f(0.0)), vec3f(2.2)) - f);

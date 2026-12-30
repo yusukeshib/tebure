@@ -983,15 +983,13 @@ impl Grid<'_> {
 impl Warp {
     /// Movement of the picture during frame `i`.
     pub fn paths(&self, i: usize) -> Paths {
-        const MARGIN: usize = 10;
         // No blur is this long; far outside the picture the lens model may fail.
         const FAR: f64 = 400.0;
         let size = (
             (self.m.width as f64 / CELL).ceil() as usize + 1,
             (self.m.height as f64 / CELL).ceil() as usize + 1,
         );
-        let wide = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
-        let (at, around) = (Grid::points(size, 0), Grid::points(wide, MARGIN));
+        let at = Grid::points(size, 0);
         let time = |k: usize| k as f64 / (NODES - 1) as f64 - 0.5;
         let tidy = |d: P2| {
             let n = d.norm();
@@ -1007,11 +1005,31 @@ impl Warp {
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             })
         };
-        // The scene of the output frame in the source at every time.
-        let views = each(NODES, &|k| self.across(i, i as f64 + time(k), &around));
+        // The scene of the output frame in the source at every time. A large shake
+        // moves the edge of the source far out of the output frame, and all of the
+        // source has to be on the grid.
+        let mut margin = 10;
+        let (wide, views) = loop {
+            let wide = (size.0 + 2 * margin, size.1 + 2 * margin);
+            let around = Grid::points(wide, margin);
+            let views = each(NODES, &|k| self.across(i, i as f64 + time(k), &around));
+            let holds = |v: &Vec<P2>| {
+                let v = Grid {
+                    size: wide,
+                    margin,
+                    v,
+                };
+                at.iter()
+                    .all(|s| (v.at(&v.inverse(s, self.zoom[i])) - s).norm() < 0.1)
+            };
+            if margin >= 80 || views.iter().all(holds) {
+                break (wide, views);
+            }
+            margin *= 2;
+        };
         let grid = |v| Grid {
             size: wide,
-            margin: MARGIN,
+            margin,
             v,
         };
         let view = grid(&views[NODES / 2]);
