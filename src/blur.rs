@@ -443,7 +443,11 @@ impl Repair {
     }
 
     /// Evidence for each exposure from frame `at` and the one before it.
-    pub fn compare(&mut self, at: usize, frames: [&Frame; 2]) -> Result<Option<Vec<f64>>, String> {
+    pub fn compare(
+        &mut self,
+        at: usize,
+        frames: [&Frame; 2],
+    ) -> Result<Option<Vec<shutter::Costs>>, String> {
         self.know(at - 1, frames[0])?;
         self.know(at, frames[1])?;
         let (hw, hh) = self.half();

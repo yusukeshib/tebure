@@ -831,6 +831,19 @@ impl Paths {
         })
     }
 
+    /// Way of the scene at a place to the next frame, or nothing at the end.
+    pub fn next(&self, p: P2) -> P2 {
+        let Some(v) = &self.near[1] else {
+            return P2::zeros();
+        };
+        Grid {
+            size: self.grid,
+            margin: 0,
+            v,
+        }
+        .at(&p)
+    }
+
     /// Way of the picture during an exposure given as a share of the frame time.
     pub fn length(&self, exposure: f64) -> f64 {
         let way = |j: usize| {
