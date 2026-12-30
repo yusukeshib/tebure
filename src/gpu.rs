@@ -1,7 +1,9 @@
 //! Compute kernels on the graphics processor.
+use crate::tone::Tone;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use wgpu::util::DeviceExt;
 
@@ -18,7 +20,7 @@ pub struct Gpu {
 }
 
 /// Uniform values of all kernels; the order is that of `Params` in the shader.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Params {
     pub size: [f32; 2],
     pub nodes: [f32; 2],
@@ -32,6 +34,7 @@ pub struct Params {
     pub sigma: f32,
     pub coarse: [f32; 2],
     pub cell: f32,
+    pub tone: Arc<Tone>,
 }
 
 impl Params {
@@ -56,6 +59,7 @@ impl Params {
         ]
         .iter()
         .flat_map(|x| x.to_le_bytes())
+        .chain(self.tone.bytes())
         .collect()
     }
 }
@@ -93,6 +97,14 @@ pub enum Bind<'a> {
 pub struct Batch<'a> {
     gpu: &'a Gpu,
     encoder: wgpu::CommandEncoder,
+}
+
+fn with_tone(code: &str) -> wgpu::ShaderModuleDescriptor<'static> {
+    let code = [code, include_str!("tone.wgsl")].concat();
+    wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(code.into()),
+    }
 }
 
 /// Futures of the native backends are ready at once.
@@ -135,10 +147,10 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let module = device.create_shader_module(wgpu::include_wgsl!("blur.wgsl"));
+        let module = device.create_shader_module(with_tone(include_str!("blur.wgsl")));
         let warp = device.create_shader_module(wgpu::include_wgsl!("warp.wgsl"));
         let track = device.create_shader_module(wgpu::include_wgsl!("track.wgsl"));
-        let colour = device.create_shader_module(wgpu::include_wgsl!("colour.wgsl"));
+        let colour = device.create_shader_module(with_tone(include_str!("colour.wgsl")));
         let inner = device.create_shader_module(wgpu::include_wgsl!("inner.wgsl"));
         Ok(Gpu {
             device,

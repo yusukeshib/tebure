@@ -10,6 +10,7 @@ pub mod motion;
 pub mod shutter;
 pub mod so3;
 pub mod solve;
+pub mod tone;
 pub mod track;
 pub mod video;
 pub mod warp;

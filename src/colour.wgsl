@@ -15,6 +15,7 @@ struct Params {
     bits: u32,       // of a stored sample, 8 or 16
     row: u32,        // words in a row of workgroups
     cell: f32,       // px between the nodes of `fine`
+    tone: array<vec4f, 49>,  // see tone.wgsl
 }
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -41,7 +42,7 @@ fn light(stored: vec3f) -> vec3f {
         let high = (exp((x - 0.5599107) / 0.17883277) + 0.28466892) / 12.0;
         return select(high, x * x / 3.0, x <= vec3f(0.5));
     }
-    return pow(x, vec3f(2.2));
+    return lights(x);
 }
 
 fn stored(light: vec3f) -> vec3f {
@@ -54,7 +55,7 @@ fn stored(light: vec3f) -> vec3f {
         let high = 0.17883277 * log(max(12.0 * x - 0.28466892, vec3f(1e-6))) + 0.5599107;
         return select(high, sqrt(3.0 * x), x <= vec3f(1.0 / 12.0));
     }
-    return pow(x, vec3f(1.0 / 2.2));
+    return stores(x);
 }
 
 fn extent(k: u32) -> vec2i {
