@@ -1142,3 +1142,55 @@ fn cubic<T: Sample>(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Option<f3
     }
     Some(s)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At its middle a frame shows what it shows, up to the borders.
+    #[test]
+    fn a_large_shake_moves_nothing_at_the_middle_of_a_frame() {
+        let n = 20;
+        let turn = |i: usize| {
+            let r = exp(&V3::new(0.0, 0.05 * i as f64, 0.0));
+            std::array::from_fn(|i| std::array::from_fn(|j| r[(i, j)]))
+        };
+        let motion = Motion {
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            lens: Lens {
+                f: 900.0,
+                k1: -0.05,
+                k2: 0.01,
+                cx: 640.0,
+                cy: 360.0,
+            },
+            readout: 0.5,
+            rotation: (0..n).map(turn).collect(),
+            position: vec![[0.0; 3]; n],
+            points: Vec::new(),
+            support: vec![1.0; n],
+            turns: None,
+            pulls: Vec::new(),
+        };
+        let options = Options {
+            stabilize: Stabilize::Lock(Some(0)),
+            rectilinear: false,
+            max_zoom: 1.05,
+            black: true,
+            dynamic: false,
+            rotation: false,
+            area: (1280.0, 720.0),
+        };
+        let warp = Warp::new(motion, &options).unwrap_or_else(|z| panic!("needs {z}"));
+        let i = 10;
+        let centre = P2::new(640.0, 360.0);
+        let shift = (warp.across(i, i as f64, &[centre])[0] - centre).norm();
+        assert!(shift > 320.0, "{shift}");
+        let paths = warp.paths(i);
+        let most = paths.real[NODES / 2].iter().map(|d| d.norm());
+        let most = most.fold(0.0, f64::max);
+        assert!(most < 0.5, "{most}");
+    }
+}

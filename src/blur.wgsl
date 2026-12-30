@@ -315,9 +315,9 @@ struct State {
 }
 
 // Along the axes of colour, one value for each pixel.
-@group(0) @binding(14) var<storage, read_write> scene: array<vec4f>;  // w: channels that may change
+@group(0) @binding(14) var<storage, read_write> scene: array<vec4f>;
 @group(0) @binding(15) var<storage, read_write> rest: array<vec4f>;
-@group(0) @binding(16) var<storage, read_write> heavy: array<vec4f>;  // diagonal of the equations
+@group(0) @binding(16) var<storage, read_write> heavy: array<vec4f>;  // diagonal of the equations; w: channels that may change
 @group(0) @binding(17) var<storage, read_write> pressed: array<vec4f>;
 @group(0) @binding(18) var<storage, read_write> parts: array<vec4f>;
 @group(0) @binding(19) var<storage, read_write> state: State;
@@ -331,6 +331,8 @@ var<workgroup> shares: array<vec4f, 64>;
 var<workgroup> sums: array<vec4f, 256>;
 var<workgroup> products: array<f32, 64>;
 
+// Sums over all pixels: `gather` and `dots` add up a workgroup into `parts`,
+// `total` adds those.
 fn gather(i: u32, wid: vec3u, v: vec4f) {
     shares[i] = v;
     workgroupBarrier();
@@ -375,7 +377,7 @@ fn open(@builtin(global_invocation_id) id: vec3u) {
     let f = textureLoad(b, q, 0);
     var mean = 0.0;
     for (var k = 0; k < 5; k++) { mean += SHARES[k] * SIZES[k]; }
-    scene[pixel(q)] = vec4f(f.rgb * TURN, 7.0);
+    scene[pixel(q)] = vec4f(f.rgb * TURN, 0.0);
     firm[pixel(q)] = state.scale * LEVELS / (mean * f.w * f.w);
 }
 
@@ -395,7 +397,8 @@ fn weight(q: vec2i) -> vec3f {
     return things(vec2f(q)).z * state.scale / (state.error * k * k);
 }
 
-// The same, weighed.
+// What is unexplained, weighed, along the axes of colour; w is the weight before
+// the division by the error of an axis.
 @compute @workgroup_size(8, 8)
 fn residual(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
@@ -460,8 +463,8 @@ fn ties(q: vec2i) -> vec4f {
 }
 
 // The equations for the mean at the present scene, `a` its weighed residual,
-// `u.gain` is the diagonal of the blur and its reverse. Light is
-// never negative: channels at zero that would go lower stay there.
+// `u.gain` the diagonal of the blur and its reverse. Light is never negative:
+// channels at zero that would go lower stay there.
 @compute @workgroup_size(8, 8)
 fn begin(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) i: u32,
          @builtin(workgroup_id) wid: vec3u) {
@@ -596,8 +599,6 @@ fn error(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
     let q = vec2i(id.xy);
     var sum = vec4f(0.0);
     if (all(q < vec2i(u.size))) {
-        let p = vec2f(q);
-        let g = things(p);
         let f = textureLoad(b, q, 0);
         let v = unexplained(q);
         let sure = v.w * things(vec2f(q)).z;

@@ -24,7 +24,7 @@ const FEW: usize = 13;
 /// Half-size px between the places where movement is measured.
 const STEP: usize = 4;
 /// Scales for following. Things move little against the scenery laid on them;
-/// groupsr ones would only find the scenery.
+/// larger ones would only find the scenery.
 const LEVELS: usize = 4;
 /// Estimates of the scene, each with the weights and the error from the one
 /// before, and steps towards each.
@@ -378,7 +378,7 @@ impl Repair {
         }
         let paths = frame.paths.clone().ok_or("a frame without movement")?;
         if !self.gpu.holds(4 * colour.words()) {
-            return Err("the frames are too groups for the graphics processor".into());
+            return Err("the frames are too large for the graphics processor".into());
         }
         let (gw, gh) = paths.grid;
         let gpu = &self.gpu;
@@ -739,6 +739,8 @@ impl Repair {
         Ok(Some(colour.add(&self.gpu, frame, all, (w, h), fine)))
     }
 
+    /// The change of the light of frame `at`, `source`: the mean of the scenes
+    /// that explain it, exposed by the steady camera instead of the real one.
     fn solve(&self, at: usize, e: f64, blur: f64, things: &Things, source: &Image) -> Image {
         let (gpu, known) = (&self.gpu, &self.known[&at]);
         let (w, h) = self.size;
@@ -1112,7 +1114,7 @@ mod tests {
             };
             let (x, y) = (one(), one());
             let [a, b] = [&x, &y].map(|v| gpu.upload([w, h, 0], 4, v));
-            let (seen, none) = (gpu.image(w, h), gpu.image(w, h));
+            let (seen, whole) = (gpu.image(w, h), gpu.image(w, h));
             let (there, trusted) = (gpu.values(2 * w * h), gpu.values(2 * w * h));
             let back = gpu.values(4 * w * h);
             let mut run = gpu.batch();
@@ -1133,8 +1135,8 @@ mod tests {
             see(&mut run, &a, &seen);
             // Where the frame says something: the exposure of ones.
             let ones = gpu.upload([w, h, 0], 4, &vec![1.0; 4 * w * h]);
-            see(&mut run, &ones, &none);
-            for (image, out) in [(&seen, &there), (&none, &trusted)] {
+            see(&mut run, &ones, &whole);
+            for (image, out) in [(&seen, &there), (&whole, &trusted)] {
                 run.run("dump", &p, groups(w, h), &[I(2, image), V(10, out)]);
             }
             let trusted = run.read(&trusted).unwrap();
@@ -1157,7 +1159,6 @@ mod tests {
             let forth = sum(&|i| there[2 * i] * y[4 * i]);
             let size = sum(&|i| (there[2 * i] * y[4 * i]).abs());
             let back = sum(&|i| back[4 * i] * x[4 * i]);
-            println!("{flat} {forth} {back} of {size}");
             assert!((forth - back).abs() < 1e-3 * size, "{forth} {back}");
         }
     }
