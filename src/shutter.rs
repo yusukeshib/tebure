@@ -123,7 +123,10 @@ pub fn evidence(
     for (b, told) in found.iter_mut().zip(told.chunks(EXPOSURES)) {
         b.costs = std::array::from_fn(|k| told[k].cost);
     }
-    Ok(Some(found))
+    // The likelihood has no value where the light varies too little for the
+    // precision of the numbers. One such cost would undo those of the whole shot.
+    found.retain(|b| b.costs.iter().all(|c| c.is_finite()));
+    Ok((!found.is_empty()).then_some(found))
 }
 
 /// Share of the evidence that counts at the exposures `at`. What is wrong with
@@ -247,6 +250,49 @@ mod tests {
         let e: Vec<_> = (0..40).map(|i| near(EXPOSURES - 1, i)).collect();
         let longest = exposure(EXPOSURES - 1);
         assert!(sequence(&e).iter().all(|x| (x - longest).abs() < 1e-9));
+    }
+
+    #[test]
+    fn blown_out_blocks_say_nothing() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let judge = Judge::new(Rc::new(gpu));
+        let (w, h) = (320, 176);
+        let paths = Paths {
+            grid: (22, 13),
+            real: (0..NODES)
+                .map(|k| vec![P2::new(k as f64, 0.0); 22 * 13])
+                .collect(),
+            wanted: Vec::new(),
+            near: [None, None],
+        };
+        // White up to a column in each frame, waves beside it. The blocks start at
+        // the columns 8, 72 and 136 and are 128 wide.
+        let blocks = |white: [usize; 2]| {
+            let light = |x: usize, y: usize, c: usize| {
+                if x < white[c] {
+                    return 1.0;
+                }
+                let wave = |fx: f32, fy: f32| (TAU * (fx * x as f32 + fy * y as f32)).sin();
+                0.4 + 0.1 * wave(0.11, 0.05) + 0.1 * wave(-0.07, 0.13) + 0.05 * wave(0.21, 0.17)
+            };
+            let pair: Vec<[f32; 2]> = (0..w * h)
+                .map(|k| [0, 1].map(|c| light(k % w, k / w, c)))
+                .collect();
+            let v = evidence(&pair, (w, h), [&paths, &paths], 2.0, &judge).unwrap();
+            let v = v.unwrap_or_default();
+            let costs = || v.iter().flat_map(|b| b.costs);
+            assert!(costs().all(f64::is_finite), "{white:?}");
+            v.iter()
+                .map(|b| b.at[0].x as usize / 2 - N / 2)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(blocks([0, 0]), [8, 72, 136]);
+        assert_eq!(blocks([136, 136]), [72, 136]);
+        // Nor does the other frame alone.
+        assert_eq!(blocks([136, 0]), [72, 136]);
+        assert_eq!(blocks([w, w]), [0; 0]);
     }
 
     #[test]
