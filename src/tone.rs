@@ -49,12 +49,15 @@ const RAMP: (f64, f64) = (3.0, (M - SIDE) as f64 - SOFT);
 const STEP: f64 = 0.1;
 const COLOUR: f64 = 0.05;
 const BACK: f64 = 0.06;
-/// Brightest value: above it light may be clipped.
+/// Brightest value: above it light may be clipped, and a value says only that
+/// there was at least as much.
 const BRIGHT: f64 = 1.0 - 7.0 / 255.0;
 /// Largest variation of the light of a side, a share of the step, on top of the
 /// error of the frame.
 const FLAT: f64 = 0.04;
 const ERROR: f64 = 2.0 / 255.0;
+/// Most light of a clipped side, in units of the brightest value.
+const MUCH: f64 = 50.0;
 /// Most profiles from one place, before and after the look at their sides.
 const KEEP: usize = 20_000;
 const MOST: usize = 1000;
@@ -278,7 +281,7 @@ impl Search {
                 for x in 0..wide {
                     let v: [f32; N] = std::array::from_fn(|k| picture.green[index(k, x)]);
                     let (a, b) = ends(&v);
-                    if (b - a).abs() < STEP || v.iter().any(|v| *v as f64 > BRIGHT) {
+                    if (b - a).abs() < STEP {
                         continue;
                     }
                     let c = middle(&v, a, b);
@@ -287,7 +290,7 @@ impl Search {
                         continue;
                     }
                     let (mut low, mut high) = (f32::MAX, f32::MIN);
-                    for k in 0..N {
+                    for k in (0..N).filter(|k| v[*k] as f64 <= BRIGHT) {
                         let q = picture.colour[index(k, x)];
                         (low, high) = (low.min(q), high.max(q));
                     }
@@ -382,7 +385,7 @@ fn even(p: &Profile, t: &Table) -> bool {
     let step = (light(b) - light(a)).abs();
     let fits = |of: &dyn Fn(f64) -> bool| {
         let side = (0..N).filter(|k| of(*k as f64 - M as f64));
-        let v: Vec<f64> = side.map(|k| p.v[k] as f64).collect();
+        let v: Vec<f64> = side.map(|k| (p.v[k] as f64).min(BRIGHT)).collect();
         if v.len() < SIDE {
             return false;
         }
@@ -417,7 +420,10 @@ fn bell(x: f64) -> (f64, f64) {
 /// A profile and what is known about its edge.
 struct Edge<'a> {
     seen: &'a Profile,
-    /// Place, the stored values of both sides, and the softness.
+    /// The side whose light is clipped.
+    clipped: Option<usize>,
+    /// Place, the stored values of both sides (the light of a clipped one), and
+    /// the softness.
     own: SVector<f64, OWN>,
     reduced: Reduced,
     weight: f64,
@@ -446,9 +452,16 @@ impl<'a> Edge<'a> {
                 (k as f64 - M as f64) * (u(r) - u(l)) / (r - l) as f64
             })
             .sum();
+        let bright = if a > b { 0 } else { 1 };
+        let clipped = seen.v.iter().any(|v| *v as f64 > BRIGHT).then_some(bright);
+        let mut sides = [a, b];
+        if let Some(i) = clipped {
+            sides[i] = 1.0;
+        }
         Edge {
             seen,
-            own: [place.clamp(-8.0, 8.0), a, b, WIDTH.0].into(),
+            clipped,
+            own: [place.clamp(-8.0, 8.0), sides[0], sides[1], WIDTH.0].into(),
             reduced: Reduced::default(),
             weight: 0.0,
         }
@@ -465,15 +478,18 @@ impl<'a> Edge<'a> {
         let at: [f64; T] = std::array::from_fn(|k| {
             place + way[0] * self.seen.way[k] as f64 + way[1] * bends[k][0] + way[2] * bends[k][1]
         });
-        let (la, lb) = (Table::at(&t.light, a), Table::at(&t.light, b));
-        let (sa, sb) = (Table::at(&t.slope, a), Table::at(&t.slope, b));
-        let (ca, cb) = (t.change(a), t.change(b));
+        // Light of a side, its slope and its change with the curve.
+        let side = |i: usize, v: f64| match self.clipped == Some(i) {
+            true => (v, 1.0, Nodes::zeros()),
+            false => (Table::at(&t.light, v), Table::at(&t.slope, v), t.change(v)),
+        };
+        let ((la, sa, ca), (lb, sb, cb)) = (side(0, a), side(1, b));
         let mut own = SMatrix::<f64, OWN, OWN>::zeros();
         let mut cross = SMatrix::<f64, OWN, ALL>::zeros();
         let mut own_right = SVector::<f64, OWN>::zeros();
         let r = &mut self.reduced;
         (r.square, r.right) = (Default::default(), Default::default());
-        let mut left = 0.0;
+        let (mut left, mut say) = (0.0, 0.0);
         for k in 0..N {
             let x = k as f64 - M as f64;
             // Share of the exposure for which the second side was seen here, and
@@ -491,7 +507,11 @@ impl<'a> Edge<'a> {
             }
             p /= T as f64;
             d.iter_mut().for_each(|d| *d /= T as f64 * soft);
-            let y = t.stored(la + (lb - la) * p);
+            let y = t.stored((la + (lb - la) * p).min(1.0));
+            let seen = self.seen.v[k] as f64;
+            if seen > BRIGHT && y > BRIGHT {
+                continue;
+            }
             let slope = Table::at(&t.slope, y);
             let g = (lb - la) / slope;
             let o = SVector::from([d[0] * g, sa * (1.0 - p) / slope, sb * p / slope, d[4] * g]);
@@ -501,8 +521,9 @@ impl<'a> Edge<'a> {
                     if i < WAY { d[i + 1] * g } else { c[i - WAY] }
                 },
             );
-            let e = self.seen.v[k] as f64 - y;
+            let e = seen.min(BRIGHT) - y;
             left += e * e;
+            say += 1.0;
             own += o * o.transpose();
             cross += o * s.transpose();
             own_right += o * e;
@@ -518,7 +539,7 @@ impl<'a> Edge<'a> {
         r.step = inverse * own_right;
         r.square -= cross.transpose() * r.by;
         r.right -= cross.transpose() * r.step;
-        r.left = (left / N as f64).sqrt();
+        r.left = (left / f64::max(say, 1.0)).sqrt();
     }
 }
 
@@ -619,7 +640,11 @@ impl Fit {
                     e.own[0] += s[0].clamp(-2.0, 2.0);
                     e.own[3] = (e.own[3] + s[3].clamp(-0.3, 0.3)).clamp(-1.5, 1.5);
                     for i in [1, 2] {
-                        e.own[i] = (e.own[i] + s[i].clamp(-0.05, 0.05)).clamp(0.0, 1.0);
+                        let (most, range) = match e.clipped == Some(i - 1) {
+                            true => (0.3 * e.own[i], (0.5, MUCH)),
+                            false => (0.05, (0.0, 1.0)),
+                        };
+                        e.own[i] = (e.own[i] + s[i].clamp(-most, most)).clamp(range.0, range.1);
                     }
                 }
             }
