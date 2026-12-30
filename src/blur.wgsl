@@ -267,15 +267,6 @@ fn weigh(@builtin(global_invocation_id) id: vec3u) {
     textureStore(o, q, vec4f(load(b, q).rgb, 2.2 * pow(m, 1.0 - 1.0 / 2.2)));
 }
 
-// Samplers know only 256 places between two pixels. That is too coarse for `back`
-// to be the exact reverse.
-fn between(p: texture_2d<f32>, at: vec2f) -> vec3f {
-    let q = vec2i(floor(at));
-    let f = at - floor(at);
-    return mix(mix(load(p, q).rgb, load(p, q + vec2i(1, 0)).rgb, f.x),
-        mix(load(p, q + vec2i(0, 1)).rgb, load(p, q + vec2i(1, 1)).rgb, f.x), f.y);
-}
-
 // The light of the picture on the way to a pixel; w is 1 if the whole way is
 // inside the picture. A way may leave it and come back.
 fn exposed(p: texture_2d<f32>, at: vec2f) -> vec4f {
@@ -286,7 +277,7 @@ fn exposed(p: texture_2d<f32>, at: vec2f) -> vec4f {
         let q = at + way(at, k).xy;
         low = min(low, q);
         high = max(high, q);
-        v += between(p, q);
+        v += look(p, q).rgb;
     }
     let inside = all(low >= vec2f(0.0)) && all(high <= u.size - 1.0);
     return vec4f(v / f32(u.n), select(0.0, 1.0, inside));

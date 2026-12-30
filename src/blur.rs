@@ -28,8 +28,8 @@ const STEP: usize = 4;
 const LEVELS: usize = 4;
 /// Estimates of the scene, each with the weights and the error from the one
 /// before, and steps towards each.
-const ROUNDS: usize = 3;
-const STEPS: usize = 30;
+const ROUNDS: usize = 2;
+const STEPS: usize = 15;
 /// Error of a frame at the start, in 8-bit levels.
 const ERROR: f32 = 2.0;
 /// Below the first length (px) of wrong blur a frame stays as it is, above the
