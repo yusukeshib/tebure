@@ -26,8 +26,12 @@ const STEP: usize = 4;
 /// Scales for following. Things move little against the scenery laid on them;
 /// larger ones would only find the scenery.
 const LEVELS: usize = 4;
-const ROUNDS: usize = 30;
-const SMOOTH: f32 = 0.004;
+/// Estimates of the scene, each with the weights and the error from the one
+/// before, and steps towards each.
+const ROUNDS: usize = 3;
+const STEPS: usize = 30;
+/// Error of a frame at the start, in 8-bit levels.
+const ERROR: f32 = 2.0;
 /// Below the first length (px) of wrong blur a frame stays as it is, above the
 /// second the repair is complete.
 const VISIBLE: (f64, f64) = (0.7, 1.4);
@@ -751,73 +755,137 @@ impl Repair {
         };
         let groups = [w.div_ceil(8), h.div_ceil(8)];
         let new = || gpu.image(w, h);
-        let (frame, t, y) = (new(), new(), new());
-        let (mut x, z, mut x2) = (new(), new(), new());
-        let (mut px, mut py, mut qx, mut qy) = (new(), new(), new(), new());
-        use Bind::Image as I;
+        let (frame, t, scene) = (new(), new(), new());
+        let (mut way, mut next) = (new(), new());
+        let (unsure, soft) = (new(), new());
+        use Bind::{Image as I, Sampler, Values as V};
+        let all = || gpu.values(4 * w * h);
+        let (x, rest, heavy, pressed) = (all(), all(), all(), all());
+        let firm = gpu.values(w * h);
+        let parts = gpu.values(4 * groups[0] * groups[1]);
+        let state = gpu.values(8);
+        let error = (ERROR / 255.0).powi(2);
+        let start = [error, error, error, error, 0.0, 0.0, 0.0, 0.0];
+        gpu.fill(&state, &start.map(f32::to_le_bytes).concat());
         let mut run = gpu.batch();
-        let soft = Params {
-            r: 12,
-            gain: SMOOTH,
+        let near = Params { r: 12, ..p };
+        run.run("blur_x", &near, groups, &[I(2, source), I(8, &t)]);
+        let binds = [I(2, &t), I(3, source), I(8, &frame)];
+        run.run("weigh", &near, groups, &binds);
+        let binds = [I(3, &frame), V(14, &x), V(19, &state), V(20, &firm)];
+        run.run("open", &p, groups, &binds);
+        let p = Params {
+            gain: known.paths.overlap(e, n as usize) as f32,
             ..p
         };
-        run.run("blur_x", &soft, groups, &[I(2, source), I(8, &t)]);
-        run.run(
-            "weigh",
-            &soft,
-            groups,
-            &[I(2, &t), I(3, source), I(8, &frame)],
-        );
-        run.run("copy", &p, groups, &[I(2, source), I(8, &x), I(9, &z)]);
-        let mut t0 = 1.0f64;
-        for _ in 0..ROUNDS {
+        let real = &known.real;
+        for round in 0..ROUNDS {
+            let light = if round == 0 { source } else { &scene };
             let binds = [
-                Bind::Sampler,
-                I(2, &z),
+                Sampler,
+                I(2, light),
                 I(3, &frame),
                 I(4, map),
-                I(6, &known.real),
+                I(6, real),
                 I(8, &t),
+                V(19, &state),
             ];
             run.run("residual", &p, groups, &binds);
             let binds = [
-                Bind::Sampler,
+                Sampler,
                 I(2, &t),
-                I(3, &z),
+                I(3, &frame),
                 I(4, map),
-                I(6, &known.real),
-                I(8, &y),
+                I(6, real),
+                I(8, &way),
+                V(14, &x),
+                V(15, &rest),
+                V(16, &heavy),
+                V(18, &parts),
+                V(19, &state),
+                V(20, &firm),
             ];
-            run.run("back", &p, groups, &binds);
-            for _ in 0..2 {
+            run.run("begin", &p, groups, &binds);
+            let sums = [V(18, &parts), V(19, &state)];
+            run.run("first", &p, [1, 1], &sums);
+            for _ in 0..STEPS {
                 let binds = [
-                    I(2, &y),
-                    I(3, &px),
-                    I(4, &py),
-                    I(5, &frame),
-                    I(8, &qx),
-                    I(9, &qy),
+                    Sampler,
+                    I(2, &way),
+                    I(3, &frame),
+                    I(4, map),
+                    I(6, real),
+                    I(8, &t),
+                    V(19, &state),
                 ];
-                run.run("dual", &p, groups, &binds);
-                std::mem::swap(&mut px, &mut qx);
-                std::mem::swap(&mut py, &mut qy);
+                run.run("seen", &p, groups, &binds);
+                let binds = [
+                    Sampler,
+                    I(2, &t),
+                    I(4, map),
+                    I(5, &way),
+                    I(6, real),
+                    V(17, &pressed),
+                    V(18, &parts),
+                    V(20, &firm),
+                ];
+                run.run("press", &p, groups, &binds);
+                run.run("far", &p, [1, 1], &sums);
+                let binds = [
+                    I(2, &way),
+                    V(14, &x),
+                    V(15, &rest),
+                    V(16, &heavy),
+                    V(17, &pressed),
+                    V(18, &parts),
+                    V(19, &state),
+                ];
+                run.run("stride", &p, groups, &binds);
+                run.run("bend", &p, [1, 1], &sums);
+                let binds = [
+                    I(2, &way),
+                    I(8, &next),
+                    V(15, &rest),
+                    V(16, &heavy),
+                    V(19, &state),
+                ];
+                run.run("direct", &p, groups, &binds);
+                std::mem::swap(&mut way, &mut next);
             }
-            let t1 = (1.0 + (1.0 + 4.0 * t0 * t0).sqrt()) / 2.0;
-            let p = Params {
-                gain: ((t0 - 1.0) / t1).min(0.9) as f32,
-                ..p
-            };
-            t0 = t1;
             let binds = [
-                I(2, &y),
-                I(3, &px),
-                I(4, &py),
-                I(5, &x),
-                I(8, &x2),
-                I(9, &z),
+                I(3, &frame),
+                I(8, &scene),
+                I(9, &unsure),
+                V(14, &x),
+                V(16, &heavy),
+                V(19, &state),
             ];
-            run.run("advance", &p, groups, &binds);
-            std::mem::swap(&mut x, &mut x2);
+            run.run("close", &p, groups, &binds);
+            if round + 1 == ROUNDS {
+                break;
+            }
+            let binds = [
+                Sampler,
+                I(2, &scene),
+                I(3, &frame),
+                I(4, map),
+                I(6, real),
+                V(16, &heavy),
+                V(18, &parts),
+                V(19, &state),
+            ];
+            run.run("error", &p, groups, &binds);
+            run.run("noise", &p, [1, 1], &sums);
+            let near = Params { r: 6, ..p };
+            run.run("blur_x", &near, groups, &[I(2, &unsure), I(8, &soft)]);
+            let binds = [
+                I(2, &soft),
+                I(3, &frame),
+                V(14, &x),
+                V(19, &state),
+                V(20, &firm),
+            ];
+            run.run("doubt", &near, groups, &binds);
         }
         run.submit();
         let p = Params {
@@ -826,15 +894,20 @@ impl Repair {
         };
         let (out, low, high) = (new(), new(), new());
         let mut run = gpu.batch();
-        run.run("range_x", &p, groups, &[I(2, &frame), I(8, &px), I(9, &py)]);
-        let binds = [I(2, &px), I(3, &py), I(8, &low), I(9, &high)];
+        run.run(
+            "range_x",
+            &p,
+            groups,
+            &[I(2, &frame), I(8, &t), I(9, &soft)],
+        );
+        let binds = [I(2, &t), I(3, &soft), I(8, &low), I(9, &high)];
         run.run("range_y", &p, groups, &binds);
         let binds = [
-            Bind::Sampler,
-            I(2, &x),
+            Sampler,
+            I(2, &scene),
             I(3, &frame),
             I(4, map),
-            I(6, &known.real),
+            I(6, real),
             I(7, &known.wanted),
             I(8, &out),
             I(12, &low),

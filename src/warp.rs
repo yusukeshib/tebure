@@ -870,6 +870,40 @@ impl Paths {
             .collect()
     }
 
+    /// How much of the light of a pixel returns to it when it is spread over
+    /// `n` samples along the way of the exposure `e` and back, on average.
+    pub fn overlap(&self, e: f64, n: usize) -> f64 {
+        // Bilinear reading and its reverse together are a cubic B-spline.
+        let near = |x: f64| {
+            let x = x.abs();
+            if x < 1.0 {
+                2.0 / 3.0 - x * x * (1.0 - x / 2.0)
+            } else {
+                (2.0 - x).max(0.0).powi(3) / 6.0
+            }
+        };
+        let places = self.real[0].len();
+        let sum: f64 = (0..places)
+            .map(|j| {
+                let at = |i: usize| {
+                    let t = ((i as f64 + 0.5) / n as f64 - 0.5) * e;
+                    let z = (t + 0.5) * (NODES - 1) as f64;
+                    let k = (z as usize).min(NODES - 2);
+                    let (a, b) = (self.real[k][j], self.real[k + 1][j]);
+                    a + (b - a) * (z - k as f64)
+                };
+                let p: Vec<P2> = (0..n).map(at).collect();
+                let one = |a: &P2| {
+                    p.iter()
+                        .map(|b| near(a.x - b.x) * near(a.y - b.y))
+                        .sum::<f64>()
+                };
+                p.iter().map(one).sum::<f64>()
+            })
+            .sum();
+        sum / (places * n * n) as f64
+    }
+
     /// Size of the difference between the wanted movement and the real one.
     pub fn wrong(&self, exposure: f64) -> f64 {
         let of = |j: usize| size(exposure, &|k| self.wanted[k][j] - self.real[k][j]);
