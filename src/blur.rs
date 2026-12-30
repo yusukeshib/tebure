@@ -30,7 +30,8 @@ const LEVELS: usize = 4;
 /// before, and steps towards each.
 const ROUNDS: usize = 2;
 const STEPS: usize = 15;
-/// Error of a frame at the start, in 8-bit levels.
+/// Error of a frame at the start, in 8-bit levels. `CLIP` in blur.wgsl is three
+/// times this.
 const ERROR: f32 = 2.0;
 /// Below the first length (px) of wrong blur a frame stays as it is, above the
 /// second the repair is complete.
@@ -1100,11 +1101,37 @@ mod tests {
         let ways = gpu.image(cw, ch * n);
         let [state, firm, parts] = [8, w * h, 4 * w * h].map(|k| gpu.values(k));
         let [scene, rest, heavy, light, pressed] = [4 * w * h; 5].map(|k| gpu.values(k));
-        gpu.fill(&state, &[1f32; 8].map(f32::to_le_bytes).concat());
+        // Errors that differ between the axes, and a whole step.
+        let uneven = [1.0, 2.0, 4.0, 1.0, 0.0, 1.0, 0.0, 0.0f32];
+        let see = || {
+            [
+                Sampler,
+                I(21, &ways),
+                V(15, &rest),
+                V(17, &pressed),
+                V(18, &parts),
+                V(19, &state),
+                V(20, &firm),
+                V(22, &light),
+            ]
+        };
+        let spread = || {
+            [
+                Sampler,
+                I(21, &ways),
+                V(14, &scene),
+                V(15, &rest),
+                V(16, &heavy),
+                V(18, &parts),
+                V(19, &state),
+                V(20, &firm),
+            ]
+        };
         // A bright scene, so that nothing is held at zero.
         let bright = [0.0024, -0.0117, -1.732, 0.0f32].map(f32::to_le_bytes);
         gpu.fill(&scene, &bright.concat().repeat(w * h));
         for flat in [true, false] {
+            gpu.fill(&state, &[1f32; 8].map(f32::to_le_bytes).concat());
             let mut one = || match flat {
                 true => vec![1.0; 4 * w * h],
                 false => random(4 * w * h),
@@ -1114,18 +1141,8 @@ mod tests {
             let mut run = gpu.batch();
             let binds = [Sampler, I(4, &map), I(6, &real), I(8, &ways)];
             run.run("trace", &p, groups(cw, ch * n), &binds);
-            let binds = [
-                Sampler,
-                I(2, &a),
-                I(3, &frame),
-                I(21, &ways),
-                V(15, &rest),
-                V(17, &pressed),
-                V(18, &parts),
-                V(19, &state),
-                V(20, &firm),
-                V(22, &light),
-            ];
+            let mut binds = vec![I(2, &a), I(3, &frame)];
+            binds.extend(see());
             run.run("seen", &p, groups(w, h), &binds);
             let there = run.read(&pressed).unwrap();
             // Nothing where the way leaves the picture.
@@ -1134,17 +1151,8 @@ mod tests {
                 .collect();
             let told = gpu.upload([w, h, 0], 4, &y);
             let mut run = gpu.batch();
-            let binds = [
-                Sampler,
-                I(2, &told),
-                I(21, &ways),
-                V(14, &scene),
-                V(15, &rest),
-                V(16, &heavy),
-                V(18, &parts),
-                V(19, &state),
-                V(20, &firm),
-            ];
+            let mut binds = vec![I(2, &told)];
+            binds.extend(spread());
             run.run("begin", &p, groups(w, h), &binds);
             let back = run.read(&rest).unwrap();
             let sum = |f: &dyn Fn(usize) -> f32| (0..w * h).map(|i| f(i) as f64).sum::<f64>();
@@ -1152,6 +1160,52 @@ mod tests {
             let size = sum(&|i| (there[4 * i] * y[4 * i]).abs());
             let back = sum(&|i| back[4 * i] * x[4 * i]);
             assert!((forth - back).abs() < 1e-3 * size, "{forth} {back}");
+
+            // The same with channels that say nothing, others in every pixel:
+            // clipped ones under a brighter scene. The rest is explained, so
+            // that a step leaves only its own exposure, weighed.
+            let p = Params { top: 1.0, ..p };
+            gpu.fill(&state, &uneven.map(f32::to_le_bytes).concat());
+            let clipped: Vec<bool> = random(4 * w * h).iter().map(|v| *v > 0.0).collect();
+            let pick = |yes: f32, no: f32| -> Vec<f32> {
+                clipped.iter().map(|c| if *c { yes } else { no }).collect()
+            };
+            let mut part = pick(1.0, 0.5);
+            part.chunks_mut(4).for_each(|v| v[3] = 1.0);
+            let part = gpu.upload([w, h, 0], 4, &part);
+            let mut brighter = pick(2.0, 0.5);
+            (0..w * h).for_each(|i| brighter[4 * i + 3] = there[4 * i + 3]);
+            let bytes: Vec<u8> = brighter.iter().flat_map(|v| v.to_le_bytes()).collect();
+            gpu.fill(&light, &bytes);
+            let x: Vec<f32> = x.iter().map(|v| 0.1 * v).collect();
+            let a = gpu.upload([w, h, 0], 4, &x);
+            let left = gpu.image(w, h);
+            let mut run = gpu.batch();
+            let mut binds = vec![I(2, &a), I(3, &part)];
+            binds.extend(see());
+            run.run("seen", &p, groups(w, h), &binds);
+            let bent = run.read(&parts).unwrap();
+            let bent: f64 = bent.iter().step_by(4).map(|v| *v as f64).sum();
+            let mut run = gpu.batch();
+            let binds = [
+                I(2, &a),
+                I(3, &part),
+                I(8, &left),
+                V(14, &scene),
+                V(17, &pressed),
+                V(19, &state),
+                V(22, &light),
+            ];
+            run.run("stride", &p, groups(w, h), &binds);
+            let mut binds = vec![I(2, &left)];
+            binds.extend(spread());
+            run.run("begin", &p, groups(w, h), &binds);
+            let back = run.read(&rest).unwrap();
+            let back: f64 = (0..4 * w * h)
+                .filter(|i| i % 4 < 3)
+                .map(|i| -(back[i] * x[i]) as f64)
+                .sum();
+            assert!((bent - back).abs() < 2e-3 * bent, "{bent} {back}");
         }
     }
 }

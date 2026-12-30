@@ -321,11 +321,11 @@ struct State {
 @group(0) @binding(14) var<storage, read_write> scene: array<vec4f>;
 @group(0) @binding(15) var<storage, read_write> rest: array<vec4f>;
 @group(0) @binding(16) var<storage, read_write> heavy: array<vec4f>;  // diagonal of the equations; w: channels that may change
-@group(0) @binding(17) var<storage, read_write> pressed: array<vec4f>;
+@group(0) @binding(17) var<storage, read_write> pressed: array<vec4f>;  // exposure of the direction
 @group(0) @binding(18) var<storage, read_write> parts: array<vec4f>;
 @group(0) @binding(19) var<storage, read_write> state: State;
-@group(0) @binding(22) var<storage, read_write> light: array<vec4f>;  // exposure of the scene; w: how far the frame counts
 @group(0) @binding(20) var<storage, read_write> firm: array<f32>;     // weight of the differences
+@group(0) @binding(22) var<storage, read_write> light: array<vec4f>;  // exposure of the scene, in channels; w: how far the frame counts
 
 fn pixel(q: vec2i) -> u32 {
     return u32(q.y) * u32(u.size.x) + u32(q.x);
@@ -372,15 +372,6 @@ fn open(@builtin(global_invocation_id) id: vec3u) {
     for (var k = 0; k < 5; k++) { mean += SHARES[k] * SIZES[k]; }
     scene[pixel(q)] = vec4f(f.rgb * TURN, 0.0);
     firm[pixel(q)] = state.scale * LEVELS / (mean * f.w * f.w);
-}
-
-// What the exposure of the scene `a` leaves unexplained in the frame `b`; w as
-// in `exposed`.
-fn unexplained(q: vec2i) -> vec4f {
-    let f = textureLoad(b, q, 0).rgb;
-    let e = exposed(a, vec2f(q));
-    let v = f - e.rgb;
-    return vec4f(select(v, max(v, vec3f(0.0)), clipped(f)), e.w);
 }
 
 fn weight(q: vec2i, trust: f32) -> vec3f {
@@ -545,7 +536,6 @@ fn seen(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     gather(i, wid, sum);
 }
 
-
 @compute @workgroup_size(256)
 fn far(@builtin(local_invocation_index) i: u32) {
     let t = total(i);
@@ -612,10 +602,10 @@ fn error(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
     var sum = vec4f(0.0);
     if (all(q < vec2i(u.size))) {
         let f = textureLoad(b, q, 0);
-        let v = unexplained(q);
-        let sure = v.w * things(vec2f(q)).z;
+        let e = exposed(a, vec2f(q));
+        let sure = e.w * things(vec2f(q)).z;
         if (sure > 0.0 && !any(clipped(f.rgb))) {
-            let y = v.rgb * TURN;
+            let y = (f.rgb - e.rgb) * TURN;
             let unsure = u.gain * state.scale / heavy[pixel(q)].xyz;
             sum = sure * vec4f((y * y + unsure) / (f.w * f.w), 1.0);
         }
