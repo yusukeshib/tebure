@@ -311,24 +311,32 @@ impl Band {
         let both: Vec<C> = (self.waves.iter().zip(&v.d).zip(v.x.iter().zip(&v.y)))
             .map(|((w, d), (x, y))| x * y.conj() * (s * w.power / (1.0 + s * w.power * d)))
             .collect();
-        for _ in 0..4 {
-            let (mut slope, mut bend) = (V::zeros(), Matrix2::zeros());
-            for ((w, z), t) in self.waves.iter().zip(&both).zip(self.turn(own.shift)) {
+        let (mut from, mut best) = (own.shift, f32::NEG_INFINITY);
+        let mut step = V::zeros();
+        for _ in 0..6 {
+            let (mut top, mut slope, mut bend) = (0.0, V::zeros(), Matrix2::zeros());
+            for ((w, z), t) in self.waves.iter().zip(&both).zip(self.turn(from + step)) {
                 let z = z * t;
+                top += z.re;
                 slope -= w.f * (TAU * z.im);
                 bend -= w.f * w.f.transpose() * (TAU * TAU * z.re);
             }
-            let Some(step) = (-bend).try_inverse().map(|b| b * slope) else {
-                break;
-            };
-            if step.norm() > 0.5 || bend.trace() >= 0.0 {
-                break;
+            // Never down again.
+            if top < best {
+                step /= 4.0;
+                continue;
             }
-            own.shift += step;
+            (from, best) = (from + step, top);
+            let up = (-bend).try_inverse().map(|b| b * slope);
+            step = match up.filter(|s| bend.trace() < 0.0 && s.dot(&slope) > 0.0) {
+                Some(s) if s.norm() < 0.5 => s,
+                _ => slope * (0.2 / slope.norm().max(1e-9)),
+            };
             if step.norm() < 0.01 {
                 break;
             }
         }
+        own.shift = from;
     }
 
     /// Best signal for the shift, and the cost there.
@@ -365,12 +373,19 @@ impl Band {
                 r = middle;
             }
         }
-        own.signal = (l + r) / 2.0;
-        let s = own.signal.exp();
-        let logs = power.iter().zip(&v.d);
-        let logs = logs.map(|(p, d)| (s * p * d).ln_1p() as f64);
-        let left = at(own.signal).0 as f64 / n as f64;
-        logs.sum::<f64>() + 2.0 * n as f64 * left.ln()
+        let cost = |signal: f32| {
+            let s = signal.exp();
+            let logs = power.iter().zip(&v.d);
+            let logs = logs.map(|(p, d)| (s * p * d).ln_1p() as f64);
+            let left = at(signal).0 as f64 / n as f64;
+            logs.sum::<f64>() + 2.0 * n as f64 * left.ln()
+        };
+        let found = (l + r) / 2.0;
+        let (new, old) = (cost(found), cost(own.signal));
+        if new < old {
+            own.signal = found;
+        }
+        new.min(old)
     }
 
     /// Least negative log-likelihood of two blocks for given movements, and what
