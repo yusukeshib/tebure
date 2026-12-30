@@ -11,10 +11,13 @@ use crate::lens::Lens;
 use crate::shutter::{Block, TIMES, during, moment};
 use crate::so3::{M3, V3, skew};
 use crate::warp::{Motion, NODES, Paths};
-use nalgebra::{Matrix2x3, Matrix4, Vector2, Vector4};
+use nalgebra::{Cholesky, DMatrix, DVector, Dyn, Matrix2x3, Matrix4, Vector2, Vector4};
 use std::sync::Arc;
 
 type P2 = Vector2<f64>;
+
+/// Second derivative by the knots, ready to be divided by.
+type Shape = Cholesky<f64, Dyn>;
 
 /// Knots per frame.
 const RATE: usize = 2;
@@ -200,19 +203,20 @@ impl Problem<'_> {
         (cost, slope)
     }
 
-    /// Share of the likelihood that counts: neighbouring frequencies and
-    /// imperfect pictures make it too sure of itself. Its curvature by the
-    /// speeds of both frames and the scatter of the blocks' slopes would
+    /// Curvature of the likelihood of each pair of frames by the speeds of both,
+    /// px per exposure, and the share of the likelihood that counts:
+    /// neighbouring frequencies and imperfect pictures make it too sure of
+    /// itself. That curvature and the scatter of the blocks' slopes would
     /// otherwise be equal (Godambe information).
-    fn weight(&self, x: &[V3], own: &[Own]) -> Option<f64> {
-        const STEP: f64 = 0.05;
+    fn curvature(&self, x: &[V3], own: &[Own]) -> (Vec<Matrix4<f64>>, Option<f64>) {
+        const STEP: f64 = 0.1;
         let knots: Vec<V3> = x.iter().map(|v| v * self.unit).collect();
-        let slopes = |of: &std::ops::Range<usize>, v: Vector4<f64>| -> Vec<Vector4<f64>> {
+        let slopes = |v: Vector4<f64>| -> Vec<Vector4<f64>> {
             let speed = |g: &[Vector2<f32>]| -> P2 {
                 let part = |(k, g): (usize, &Vector2<f32>)| g.cast::<f64>() * moment(k, 1.0);
                 g.iter().enumerate().map(part).sum()
             };
-            self.tell(of.clone(), own, &knots, v)
+            self.tell(0..self.seen.len(), own, &knots, v)
                 .iter()
                 .map(|(_, [p, q], _)| {
                     let (p, q) = (speed(p), speed(q));
@@ -220,37 +224,80 @@ impl Problem<'_> {
                 })
                 .collect()
         };
-        let mut found: Vec<f64> = self
-            .pairs
-            .iter()
-            .filter_map(|of| {
-                let mut bend = Matrix4::zeros();
-                for k in 0..4 {
-                    let v = Vector4::ith(k, STEP);
-                    let sum = |v| slopes(of, v).iter().sum::<Vector4<f64>>();
-                    bend.set_column(k, &((sum(v) - sum(-v)) / (2.0 * STEP)));
-                }
-                let e = ((bend + bend.transpose()) / 2.0).symmetric_eigen();
-                let all = slopes(of, Vector4::zeros());
-                let mean = all.iter().sum::<Vector4<f64>>() / all.len() as f64;
-                let (mut n, mut ratio) = (0.0, 0.0);
-                for k in (0..4).filter(|k| e.eigenvalues[*k] > 0.0) {
-                    let along = |g: &Vector4<f64>| (g - mean).dot(&e.eigenvectors.column(k));
-                    let scatter: f64 = all.iter().map(|g| along(g).powi(2)).sum();
-                    n += 1.0;
-                    ratio += scatter / e.eigenvalues[k];
-                }
-                (ratio > 0.0).then_some(n / ratio)
-            })
-            .collect();
+        let here = slopes(Vector4::zeros());
+        let there: [_; 4] = std::array::from_fn(|k| slopes(Vector4::ith(k, STEP)));
+        let mut found = Vec::new();
+        let bends = self.pairs.iter().map(|of| {
+            let sum = |v: &[Vector4<f64>]| v[of.clone()].iter().sum::<Vector4<f64>>();
+            let columns = there.each_ref().map(|v| (sum(v) - sum(&here)) / STEP);
+            let bend = Matrix4::from_columns(&columns);
+            let mut e = ((bend + bend.transpose()) / 2.0).symmetric_eigen();
+            let mean = sum(&here) / of.len() as f64;
+            let (mut n, mut ratio) = (0.0, 0.0);
+            for k in (0..4).filter(|k| e.eigenvalues[*k] > 0.0) {
+                let along = |g: &Vector4<f64>| (g - mean).dot(&e.eigenvectors.column(k));
+                let scatter: f64 = here[of.clone()].iter().map(|g| along(g).powi(2)).sum();
+                n += 1.0;
+                ratio += scatter / e.eigenvalues[k];
+            }
+            if ratio > 0.0 {
+                found.push(n / ratio);
+            }
+            e.eigenvalues.iter_mut().for_each(|v| *v = v.max(0.0));
+            e.recompose()
+        });
+        let bends = bends.collect();
         found.sort_by(f64::total_cmp);
-        found.get(found.len() / 2).map(|w| w.min(1.0))
+        (bends, found.get(found.len() / 2).map(|w| f64::min(*w, 1.0)))
     }
 
-    /// Lowers the cost from `x` on (L-BFGS).
-    fn lower(&self, x: &mut Vec<V3>, weight: f64, own: &mut Vec<Own>, rounds: usize) {
+    /// Approximate second derivative of the cost by the knots, px.
+    fn shape(&self, n: usize, bends: &[Matrix4<f64>], weight: f64) -> Option<Shape> {
+        let mut a = DMatrix::from_diagonal_element(3 * n, 3 * n, 1.0 / (PRIOR * PRIOR));
+        for h in &self.holds {
+            for (i, v) in h.weights.iter().enumerate() {
+                for (j, w) in h.weights.iter().enumerate() {
+                    let part = h.a * (v * w * self.unit * self.unit);
+                    let mut to = a.fixed_view_mut::<3, 3>(3 * (h.first + i), 3 * (h.first + j));
+                    to += part;
+                }
+            }
+        }
+        let even: f64 = (0..TIMES).map(|k| moment(k, 1.0).powi(2)).sum();
+        for (of, bend) in self.pairs.iter().zip(bends) {
+            // Speeds of both frames by the knots, mean over the blocks.
+            let seen = &self.seen[of.clone()];
+            let firsts = || seen.iter().flat_map(|s| &s.sides).map(|s| s.first);
+            let (from, to) = (firsts().min()?, firsts().max()? + NEAR);
+            let mut v = DMatrix::zeros(4, 3 * (to - from));
+            for (c, side) in seen.iter().flat_map(|s| s.sides.iter().enumerate()) {
+                for j in 0..NEAR {
+                    let speed = |(k, w): (usize, &[f64; NEAR])| w[j] * moment(k, 1.0);
+                    let speed: f64 = side.weights.iter().enumerate().map(speed).sum();
+                    let part = side.turn * (speed / even / seen.len() as f64 * self.unit);
+                    let mut to = v.fixed_view_mut::<2, 3>(2 * c, 3 * (side.first - from + j));
+                    to += part;
+                }
+            }
+            let size = 3 * (to - from);
+            let part = v.transpose() * bend * &v * weight;
+            let mut to = a.view_mut((3 * from, 3 * from), (size, size));
+            to += part;
+        }
+        a.cholesky()
+    }
+
+    /// Lowers the cost from `x` on: L-BFGS that starts from the known `shape`.
+    fn lower(
+        &self,
+        x: &mut Vec<V3>,
+        weight: f64,
+        own: &mut Vec<Own>,
+        shape: &Shape,
+        rounds: usize,
+    ) {
         /// No step moves a knot further than this, px.
-        const FAR: f64 = 2.0;
+        const FAR: f64 = 5.0;
         let dot = |a: &[V3], b: &[V3]| a.iter().zip(b).map(|(a, b)| a.dot(b)).sum::<f64>();
         let add = |a: &[V3], b: &[V3], s: f64| -> Vec<V3> {
             a.iter().zip(b).map(|(a, b)| a + b * s).collect()
@@ -265,17 +312,18 @@ impl Problem<'_> {
                 d = add(&d, y, -a);
                 parts.push(a);
             }
-            if let Some((s, y, _)) = past.last() {
-                let k = dot(s, y) / dot(y, y);
-                d.iter_mut().for_each(|d| *d *= k);
-            }
+            let flat = DVector::from_iterator(3 * d.len(), d.iter().flat_map(|d| [d.x, d.y, d.z]));
+            let flat = shape.solve(&flat);
+            d = flat
+                .as_slice()
+                .chunks(3)
+                .map(V3::from_column_slice)
+                .collect();
             for ((s, y, r), a) in past.iter().zip(parts.iter().rev()) {
                 d = add(&d, s, a - r * dot(y, &d));
             }
             let far = d.iter().map(|d| d.amax()).fold(0.0, f64::max);
-            let first = if past.is_empty() { 0.5 } else { FAR };
-            let mut step =
-                (first / far.max(1e-12)).min(if past.is_empty() { f64::MAX } else { 1.0 });
+            let mut step = (FAR / far.max(1e-12)).min(1.0);
             let down = dot(&d, &slope);
             let mut next = None;
             for _ in 0..8 {
@@ -415,11 +463,17 @@ pub fn estimate(
             let paths = [&*s.sides[0].base, &*s.sides[1].base];
             own[0] = p.band.least(&fourier, &s.block.pair, paths).1;
         });
-        // The weight is only right near the solution; the first one is of the
+        // The share is only right near the solution; the first one is of the
         // usual size.
-        p.lower(&mut x, 0.01, &mut own, 40);
-        if let Some(w) = p.weight(&x, &own) {
-            p.lower(&mut x, w, &mut own, 60);
+        let mut share = 0.01;
+        for rounds in [10, 25] {
+            let (bends, found) = p.curvature(&x, &own);
+            if rounds > 10 {
+                share = found.unwrap_or(share);
+            }
+            if let Some(shape) = p.shape(n, &bends, share) {
+                p.lower(&mut x, share, &mut own, &shape, rounds);
+            }
         }
         x.iter_mut().for_each(|x| *x *= p.unit);
     }

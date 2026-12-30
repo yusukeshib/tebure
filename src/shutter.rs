@@ -112,25 +112,18 @@ pub fn evidence(
     (!found.is_empty()).then_some(found)
 }
 
-/// Share of the evidence that counts. Neighbouring frequencies and imperfect
-/// pictures make the likelihood too sure of itself; how much shows in the
-/// scatter of the blocks' slopes against the curvature of their sum, which would
-/// be equal (Godambe information).
-fn weight(evidence: &[Option<Vec<Costs>>]) -> f64 {
+/// Share of the evidence that counts at the exposures `at`. What is wrong with
+/// the known movement is wrong for a whole pair of frames, and neighbouring
+/// frequencies are not independent, so the likelihood is too sure of itself. How
+/// much shows in the scatter of the pairs' slopes against the curvature of their
+/// sum, which would be equal (Godambe information).
+fn weight(sums: &[Costs], at: &[usize]) -> f64 {
     let (mut curvature, mut scatter) = (0.0, 0.0);
-    for v in evidence.iter().flatten() {
-        let sum = |k: usize| v.iter().map(|c| c[k]).sum::<f64>();
-        let Some(k) = (0..EXPOSURES).min_by(|a, b| sum(*a).total_cmp(&sum(*b))) else {
-            continue;
-        };
-        if v.len() < 2 || k == 0 || k == EXPOSURES - 1 {
-            continue;
+    for (c, k) in sums.iter().zip(at) {
+        if (1..EXPOSURES - 1).contains(k) {
+            curvature += c[k + 1] + c[k - 1] - 2.0 * c[*k];
+            scatter += ((c[k + 1] - c[k - 1]) / 2.0).powi(2);
         }
-        let slope = |c: &Costs| (c[k + 1] - c[k - 1]) / 2.0;
-        let n = v.len() as f64;
-        let mean = v.iter().map(slope).sum::<f64>() / n;
-        curvature += sum(k + 1) + sum(k - 1) - 2.0 * sum(k);
-        scatter += v.iter().map(|c| (slope(c) - mean).powi(2)).sum::<f64>() * n / (n - 1.0);
     }
     if scatter > 0.0 {
         (curvature / scatter).clamp(0.0, 1.0)
@@ -142,17 +135,32 @@ fn weight(evidence: &[Option<Vec<Costs>>]) -> f64 {
 /// Exposure of every frame of a shot from its [`evidence`]; the shutter
 /// rarely changes.
 pub fn sequence(evidence: &[Option<Vec<Costs>>]) -> Vec<f64> {
-    let n = evidence.len();
-    let weight = weight(evidence);
     // The evidence at `i` is about the frames `i - 1` and `i`; it counts once.
-    let costs: Vec<Costs> = evidence
+    let sums: Vec<Costs> = evidence
         .iter()
-        .map(|v| {
-            std::array::from_fn(|k| {
-                let sum: f64 = v.iter().flatten().map(|c| c[k]).sum();
-                weight * sum + 1e-6 * (exposure(k) - USUAL).abs()
-            })
-        })
+        .map(|v| std::array::from_fn(|k| v.iter().flatten().map(|c| c[k]).sum()))
+        .collect();
+    // From one exposure for all frames on; each change it then finds explains
+    // some of the scatter.
+    let total = |k: &usize| sums.iter().map(|c| c[*k]).sum::<f64>();
+    let best = (0..EXPOSURES).min_by(|a, b| total(a).total_cmp(&total(b)));
+    let mut at = vec![best.unwrap_or(0); evidence.len()];
+    for _ in 0..8 {
+        let next = likely(&sums, weight(&sums, &at));
+        if next == at {
+            break;
+        }
+        at = next;
+    }
+    at.into_iter().map(exposure).collect()
+}
+
+/// Likeliest sequence of exposures.
+fn likely(sums: &[Costs], weight: f64) -> Vec<usize> {
+    let n = sums.len();
+    let costs: Vec<Costs> = sums
+        .iter()
+        .map(|c| std::array::from_fn(|k| weight * c[k] + 1e-6 * (exposure(k) - USUAL).abs()))
         .collect();
     let cost = |i: usize, k: usize| costs.get(i).map_or(0.0, |c| c[k]);
     let mut total: Vec<f64> = (0..EXPOSURES).map(|k| cost(0, k)).collect();
@@ -175,10 +183,10 @@ pub fn sequence(evidence: &[Option<Vec<Costs>>]) -> Vec<f64> {
         from.push(back);
     }
     let mut k = least(&total);
-    let mut out = vec![exposure(k)];
+    let mut out = vec![k];
     for back in from.iter().rev() {
         k = back[k];
-        out.push(exposure(k));
+        out.push(k);
     }
     out.reverse();
     out.truncate(n);
@@ -197,11 +205,23 @@ mod tests {
             let of = |m: f64| std::array::from_fn(|k| 50.0 * (k as f64 - best as f64 - m).powi(2));
             Some([-5.0, -2.0, 0.0, 2.0, 5.0].map(of).to_vec())
         };
-        let mut e = vec![for_(10); 40];
+        // Nor do the pairs, exactly.
+        let near = |best: usize, i: usize| {
+            let mut v = for_(best)?;
+            let off = if i % 2 == 0 { 40.0 } else { -40.0 };
+            for c in &mut v {
+                c.iter_mut()
+                    .enumerate()
+                    .for_each(|(k, c)| *c += off * k as f64);
+            }
+            Some(v)
+        };
+        let mut e: Vec<_> = (0..40)
+            .map(|i| near(if i < 20 { 10 } else { 4 }, i))
+            .collect();
         e[7] = None;
         // One wrong frame does not change the shutter, many do.
         e[12] = for_(8);
-        e[20..].fill(for_(4));
         let s = sequence(&e);
         assert_eq!(s.len(), 40);
         assert!(s[..19].iter().all(|x| (x - exposure(10)).abs() < 1e-9));
