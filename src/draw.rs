@@ -243,6 +243,7 @@ mod tests {
             points: Vec::new(),
             support: vec![1.0; 20],
             turns: None,
+            pulls: Vec::new(),
         };
         let options = Options {
             stabilize: Stabilize::Lock(None),

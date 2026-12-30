@@ -10,8 +10,10 @@ use std::sync::{Arc, mpsc};
 use tebure::blur::{Colour, Frame, Repair};
 use tebure::draw::{Painter, Picture};
 use tebure::gpu::Gpu;
+use tebure::inner::Judge;
+use tebure::knots::{Inner, estimate};
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
-use tebure::shutter::sequence;
+use tebure::shutter::{Block, sequence};
 use tebure::video::{Codec, Format, Info, Rate, Reader, Sink, Span, Writer, probe};
 use tebure::warp::{Options, Stabilize, Warp};
 
@@ -833,7 +835,8 @@ fn ahead<'a>(
     mut r: Reader,
     m: &'a MotionFile,
     plan: &'a Plan,
-    movement: bool,
+    // Further rotation of every frame, as far as it is known.
+    inner: Option<&'a [Option<Inner>]>,
 ) -> mpsc::Receiver<Result<Frame, String>> {
     let (send, read) = mpsc::sync_channel(WAITING);
     sc.spawn(move || {
@@ -846,11 +849,16 @@ fn ahead<'a>(
         for (i, f) in read.iter().enumerate() {
             let paths = || {
                 let (warp, k) = plan.at(m, i);
-                Some(Arc::new(warp?.paths(k)))
+                let mut paths = warp?.paths(k);
+                let shot = m.shots.partition_point(|s| s.first <= i) - 1;
+                if let (Some(Some(r)), Some(q)) = (inner?.get(i), &m.shots[shot].motion) {
+                    r.correct(&mut paths, q);
+                }
+                Some(Arc::new(paths))
             };
             let f = f.map(|bytes| Frame {
                 bytes,
-                paths: (movement && i < m.times.len()).then(paths).flatten(),
+                paths: (i < m.times.len()).then(paths).flatten(),
             });
             if send.send(f).is_err() {
                 break;
@@ -860,7 +868,13 @@ fn ahead<'a>(
     ready
 }
 
-/// Exposure of every frame as a share of the frame time.
+/// Frames whose movement is worked out at once, and those before and after them
+/// that take part.
+const SPAN: usize = 60;
+const OVER: usize = 8;
+
+/// Exposure of every frame as a share of the frame time, and the rotation of the
+/// camera on top of its pose.
 fn exposures(
     input: &Path,
     info: &Info,
@@ -868,9 +882,9 @@ fn exposures(
     plan: &Plan,
     gpu: Rc<Gpu>,
     colour: &Colour,
-) -> Res<Vec<f64>> {
+) -> Res<(Vec<f64>, Vec<Option<Inner>>)> {
     let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref()) else {
-        return Ok(vec![0.0; m.times.len()]);
+        return Ok((vec![0.0; m.times.len()], Vec::new()));
     };
     let size = (q.width.div_ceil(2), q.height.div_ceil(2));
     let name = if full_range(info) {
@@ -880,33 +894,55 @@ fn exposures(
     };
     let format = Format::holding(name).unwrap();
     // Of its own, as these frames are smaller than those to repair.
+    let judge = Judge::new(gpu.clone());
     let mut repair = Repair::new(gpu, (q.width, q.height), colour.stored_as(&format, size));
     let r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
     let say = progress();
     let n = m.times.len();
-    let mut evidence = Vec::new();
+    let mut exposure = vec![0.0; n];
+    let mut inner = vec![None; n];
     std::thread::scope(|sc| {
-        let frames = ahead(sc, r, m, plan, true);
+        let frames = ahead(sc, r, m, plan, Some(&[]));
+        let mut costs = vec![None; n];
+        let mut blocks: Vec<Option<Vec<Block>>> = (0..n).map(|_| None).collect();
+        let mut paths = vec![None; n];
         let mut last: Option<Frame> = None;
-        for f in frames.iter().take(n) {
+        // Frames of the shot that are worked out.
+        let mut done = 0;
+        for (i, f) in frames.iter().take(n).enumerate() {
             let f = f.map_err(Fail::Input)?;
-            let i = evidence.len();
-            evidence.push(match (&f.paths, &last) {
-                (Some(_), Some(l)) if plan.at(m, i).1 > 0 => {
-                    repair.compare(i, [l, &f]).map_err(Fail::Output)?
-                }
-                _ => None,
-            });
+            let shot = &m.shots[m.shots.partition_point(|s| s.first <= i) - 1];
+            let end = shot.first + shot.frames;
+            done = done.max(shot.first);
+            if let (Some(_), Some(l), true) = (&f.paths, &last, i > shot.first) {
+                blocks[i] = repair.compare(i, [l, &f], &judge).map_err(Fail::Output)?;
+                let of = |v: &Vec<Block>| v.iter().map(|b| b.costs).collect::<Vec<_>>();
+                costs[i] = blocks[i].as_ref().map(of);
+            }
+            paths[i] = f.paths.clone();
             last = Some(f);
             say("measured frames", i + 1, n);
+            if i + 1 == end || i + 1 == done + SPAN + OVER {
+                let to = if i + 1 == end { end } else { done + SPAN };
+                let from = done.saturating_sub(OVER).max(shot.first);
+                let e = sequence(&costs[shot.first..=i]);
+                exposure[done..to].copy_from_slice(&e[done - shot.first..to - shot.first]);
+                if let Some(q) = &shot.motion {
+                    let (e, k) = (&e[from - shot.first..], from - shot.first);
+                    let r = estimate(&blocks[from..=i], &paths[from..=i], e, q, k, &judge);
+                    let r = r.map_err(Fail::Output)?;
+                    let r = r.into_iter().skip(done - from).map(Some);
+                    inner[done..to].iter_mut().zip(r).for_each(|(o, r)| *o = r);
+                }
+                done = to;
+                let old = done.saturating_sub(OVER);
+                blocks[..old].iter_mut().for_each(|b| *b = None);
+                paths[..old].iter_mut().for_each(|p| *p = None);
+            }
         }
         Ok(())
     })?;
-    evidence.resize(n, None);
-    Ok(m.shots
-        .iter()
-        .flat_map(|s| sequence(&evidence[s.first..s.first + s.frames]))
-        .collect())
+    Ok((exposure, inner))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -926,7 +962,7 @@ fn render(
     let file = Pending::new(&out.output);
     let size = (info.width, info.height);
     let full = full_range(info);
-    let mut exposure = Vec::new();
+    let (mut exposure, mut inner) = (Vec::new(), Vec::new());
     let mut repair = None;
     let mut painter = Painter::new(gpu.clone());
     if let Some(gpu) = gpu
@@ -934,7 +970,7 @@ fn render(
         && let Some(q) = m.shots.iter().find_map(|s| s.motion.as_ref())
     {
         let colour = Colour::of(info, full);
-        exposure = exposures(input, info, m, &plan, gpu.clone(), &colour)?;
+        (exposure, inner) = exposures(input, info, m, &plan, gpu.clone(), &colour)?;
         repair = Some(Repair::new(gpu, (q.width, q.height), colour));
     }
     let r = Reader::open(input, m.span, size, false, &info.format).map_err(Fail::Input)?;
@@ -943,7 +979,7 @@ fn render(
     let n = m.times.len();
     let (mut i, mut repaired) = (0, 0);
     let w = std::thread::scope(|sc| {
-        let frames = ahead(sc, r, m, &plan, repair.is_some());
+        let frames = ahead(sc, r, m, &plan, repair.is_some().then_some(&*inner));
         let (send, drawn) = mpsc::sync_channel::<Vec<u8>>(WAITING);
         let writer = sc.spawn(move || {
             for f in drawn {

@@ -178,6 +178,7 @@ fn shot(
         points: s.points,
         support: Vec::new(),
         turns: None,
+        pulls: s.pulls,
     };
     m.check(&tracks);
     if m.supported() > 0.0 {

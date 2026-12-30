@@ -65,7 +65,9 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
   a pan and of moving things stays; a frame taken while the hand happened to stand
   still during a pan becomes softer. Very long blur is only partly repaired and
   can look painted, and there is no check of the result: compare before you keep
-  it. It works at up to 1920 px, and detail finer than that is not restored.
+  it. It works at up to 1920 px, and detail finer than that is not restored. In
+  pictures less than about 288 px high the exposure cannot be measured; half of
+  the frame time is taken.
 - The graphics processor (GPU) is used through Metal or Vulkan. Linux needs its
   driver and the Vulkan loader (`libvulkan.so.1`). `--motion-blur keep` corrects
   the frames on the GPU when there is one and on the CPU otherwise;
