@@ -9,8 +9,11 @@
 //!   sum log(1 + K D) + n log sum(|A|² + |B|² - |h|² K / (1 + K D)),
 //!
 //! where the level of the noise is eliminated as well.
-use nalgebra::{Complex, Matrix2, Vector2};
+use nalgebra::{Complex, Vector2};
 use std::f32::consts::TAU;
+
+use crate::gpu::{Bind, Gpu, Values};
+use std::rc::Rc;
 
 type C = Complex<f32>;
 type V = Vector2<f32>;
@@ -39,13 +42,6 @@ fn frequency(k: usize) -> f32 {
 /// The frequencies compared. The other half of the plane says the same.
 pub struct Band {
     waves: Vec<Wave>,
-    runs: Vec<Run>,
-}
-
-/// Neighbouring columns of a row: the first wave and their number.
-struct Run {
-    first: usize,
-    len: usize,
 }
 
 /// Spectra of the same block in two frames, at the frequencies of [`Band`].
@@ -61,47 +57,6 @@ pub struct Own {
     pub shift: V,
     /// Logarithm of the signal to noise ratio.
     pub signal: f32,
-}
-
-/// Ka* A, Kb* B and D of every frequency, and the power of both blocks.
-struct Sums {
-    x: Vec<C>,
-    y: Vec<C>,
-    d: Vec<f32>,
-    power: f32,
-}
-
-/// Derivatives of [`Band::cost`].
-#[derive(Default)]
-pub struct Slope {
-    pub paths: [Vec<V>; 2],
-    pub own: Own,
-}
-
-/// Turn of every row or column of a spectrum by a movement.
-fn turns(d: f32) -> [C; N] {
-    let step = C::from_polar(1.0, TAU * d / N as f32);
-    let mut out = [C::new(1.0, 0.0); N];
-    for k in 1..N / 2 {
-        out[k] = out[k - 1] * step;
-        out[N - k] = out[k].conj();
-    }
-    out[N / 2] = (out[N / 2 - 1] * step).conj();
-    out
-}
-
-/// Sum of the products, in lanes the processor adds at once.
-fn dot(a: &[C], b: &[C]) -> C {
-    let (mut re, mut im) = ([0.0f32; 8], [0.0f32; 8]);
-    let ((a, a_), (b, b_)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    for (a, b) in a.iter().zip(b) {
-        for k in 0..8 {
-            re[k] += a[k].re * b[k].re - a[k].im * b[k].im;
-            im[k] += a[k].re * b[k].im + a[k].im * b[k].re;
-        }
-    }
-    let rest: C = a_.iter().zip(b_).map(|(a, b)| a * b).sum();
-    rest + C::new(re.iter().sum(), im.iter().sum())
 }
 
 /// Spectra of blocks.
@@ -180,9 +135,6 @@ impl Fourier {
     }
 }
 
-/// Longest shift between the pictures, px.
-const SHIFT: isize = 8;
-
 impl Default for Band {
     fn default() -> Self {
         Self::new()
@@ -206,18 +158,7 @@ impl Band {
             .collect();
         let mean = v.iter().map(|w| w.power).sum::<f32>() / v.len() as f32;
         v.iter_mut().for_each(|w| w.power /= mean);
-        let mut runs: Vec<Run> = Vec::new();
-        for (i, w) in v.iter().enumerate() {
-            let next = |r: &&mut Run| {
-                let l = &v[r.first + r.len - 1];
-                l.row == w.row && l.column + 1 == w.column
-            };
-            match runs.last_mut().filter(next) {
-                Some(r) => r.len += 1,
-                None => runs.push(Run { first: i, len: 1 }),
-            }
-        }
-        Band { waves: v, runs }
+        Band { waves: v }
     }
 
     /// The frequencies compared out of a whole spectrum.
@@ -225,272 +166,204 @@ impl Band {
         let at = |w: &Wave| spectrum[w.row * N + w.column];
         self.waves.iter().map(at).collect()
     }
-
-    /// Row and columns of a run.
-    fn place(&self, r: &Run) -> (usize, std::ops::Range<usize>) {
-        let w = &self.waves[r.first];
-        (w.row, w.column..w.column + r.len)
-    }
-
-    /// Turn of every frequency by a shift.
-    fn turn(&self, d: V) -> Vec<C> {
-        let (x, y) = (turns(d.x), turns(d.y));
-        let of = |w: &Wave| x[w.column] * y[w.row];
-        self.waves.iter().map(of).collect()
-    }
-
-    /// Mean turn of every frequency along a path.
-    fn blur(&self, path: &[V]) -> Vec<C> {
-        let mut out = vec![C::default(); self.waves.len()];
-        for d in path {
-            let (x, y) = (turns(d.x), turns(d.y));
-            for r in &self.runs {
-                let (row, columns) = self.place(r);
-                let y = y[row];
-                for (o, x) in out[r.first..r.first + r.len].iter_mut().zip(&x[columns]) {
-                    o.re += x.re * y.re - x.im * y.im;
-                    o.im += x.re * y.im + x.im * y.re;
-                }
-            }
-        }
-        out.iter_mut().for_each(|o| *o /= path.len() as f32);
-        out
-    }
-
-    /// Derivative by the path from the one by its [`Self::blur`].
-    fn back(&self, path: &[V], slope: &[C]) -> Vec<V> {
-        let g: Vec<C> = slope.iter().map(|g| g.conj()).collect();
-        let across: Vec<C> = g.iter().zip(&self.waves).map(|(g, w)| g * w.f.x).collect();
-        path.iter()
-            .map(|d| {
-                let (x, y) = (turns(d.x), turns(d.y));
-                let mut sum = V::zeros();
-                for r in &self.runs {
-                    let (row, columns) = self.place(r);
-                    let (x, of) = (&x[columns], r.first..r.first + r.len);
-                    let fy = self.waves[r.first].f.y;
-                    sum.x -= (dot(&across[of.clone()], x) * y[row]).im;
-                    sum.y -= (dot(&g[of], x) * y[row]).im * fy;
-                }
-                sum * (TAU / path.len() as f32)
-            })
-            .collect()
-    }
-
-    fn sums(&self, pair: &Pair, k: &[Vec<C>; 2]) -> Sums {
-        let [ka, kb] = k;
-        let of = |k: &[C], v: &[C]| k.iter().zip(v).map(|(k, v)| k.conj() * v).collect();
-        Sums {
-            x: of(ka, &pair.a),
-            y: of(kb, &pair.b),
-            d: ka
-                .iter()
-                .zip(kb)
-                .map(|(a, b)| a.norm_sqr() + b.norm_sqr())
-                .collect(),
-            power: pair.a.iter().chain(&pair.b).map(|v| v.norm_sqr()).sum(),
-        }
-    }
-
-    /// Highest correlation for shifts up to [`SHIFT`]. The shift only turns the
-    /// product of both parts of h.
-    fn search(&self, fourier: &Fourier, v: &Sums, signal: f32) -> V {
-        let s = signal.exp();
-        let mut all = vec![C::default(); N * N];
-        for (i, w) in self.waves.iter().enumerate() {
-            let g = s * w.power / (1.0 + s * w.power * v.d[i]);
-            all[w.row * N + w.column] = (v.x[i] * v.y[i].conj()).conj() * g;
-        }
-        fourier.transform(&mut all);
-        peak(&all)
-    }
-
-    /// Up to the top of the correlation near `own.shift`.
-    fn climb(&self, v: &Sums, own: &mut Own) {
-        let s = own.signal.exp();
-        let both: Vec<C> = (self.waves.iter().zip(&v.d).zip(v.x.iter().zip(&v.y)))
-            .map(|((w, d), (x, y))| x * y.conj() * (s * w.power / (1.0 + s * w.power * d)))
-            .collect();
-        let (mut from, mut best) = (own.shift, f32::NEG_INFINITY);
-        let mut step = V::zeros();
-        for _ in 0..6 {
-            let (mut top, mut slope, mut bend) = (0.0, V::zeros(), Matrix2::zeros());
-            for ((w, z), t) in self.waves.iter().zip(&both).zip(self.turn(from + step)) {
-                let z = z * t;
-                top += z.re;
-                slope -= w.f * (TAU * z.im);
-                bend -= w.f * w.f.transpose() * (TAU * TAU * z.re);
-            }
-            // Never down again.
-            if top < best {
-                step /= 4.0;
-                continue;
-            }
-            (from, best) = (from + step, top);
-            let up = (-bend).try_inverse().map(|b| b * slope);
-            step = match up.filter(|s| bend.trace() < 0.0 && s.dot(&slope) > 0.0) {
-                Some(s) if s.norm() < 0.5 => s,
-                _ => slope * (0.2 / slope.norm().max(1e-9)),
-            };
-            if step.norm() < 0.01 {
-                break;
-            }
-        }
-        own.shift = from;
-    }
-
-    /// Best signal for the shift, and the cost there.
-    fn level(&self, v: &Sums, own: &mut Own) -> f64 {
-        let n = self.waves.len();
-        let turn = self.turn(own.shift);
-        let part = |((x, y), t): ((&C, &C), &C)| (x + y * t.conj()).norm_sqr();
-        let h: Vec<f32> = v.x.iter().zip(&v.y).zip(&turn).map(part).collect();
-        let power: Vec<f32> = self.waves.iter().map(|w| w.power).collect();
-        // What is left, and the slope of the cost by the signal.
-        let at = |signal: f32| {
-            let s = signal.exp();
-            let mut sum = [[0.0f32; 8]; 3];
-            for ((p, d), h) in power.chunks(8).zip(v.d.chunks(8)).zip(h.chunks(8)) {
-                for (l, ((p, d), h)) in p.iter().zip(d).zip(h).enumerate() {
-                    let k = s * p;
-                    let part = 1.0 / (1.0 + k * d);
-                    sum[0][l] += h * k * part;
-                    sum[1][l] += k * d * part;
-                    sum[2][l] += h * k * part * part;
-                }
-            }
-            let [taken, up, down] = sum.map(|s| s.iter().sum::<f32>());
-            let left = (v.power - taken).max(1e-6 * v.power);
-            (left, up - 2.0 * n as f32 * down / left)
-        };
-        // The cost has one valley in the signal.
-        let (mut l, mut r) = (-4.0f32, 16.0f32);
-        for _ in 0..12 {
-            let middle = (l + r) / 2.0;
-            if at(middle).1 < 0.0 {
-                l = middle;
-            } else {
-                r = middle;
-            }
-        }
-        let cost = |signal: f32| {
-            let s = signal.exp();
-            let logs = power.iter().zip(&v.d);
-            let logs = logs.map(|(p, d)| (s * p * d).ln_1p() as f64);
-            let left = at(signal).0 as f64 / n as f64;
-            logs.sum::<f64>() + 2.0 * n as f64 * left.ln()
-        };
-        let found = (l + r) / 2.0;
-        let (new, old) = (cost(found), cost(own.signal));
-        if new < old {
-            own.signal = found;
-        }
-        new.min(old)
-    }
-
-    /// Least negative log-likelihood of two blocks for given movements, and what
-    /// is unknown about the block there.
-    pub fn least(&self, fourier: &Fourier, pair: &Pair, paths: [&[V]; 2]) -> (f64, Own) {
-        let v = self.sums(pair, &paths.map(|p| self.blur(p)));
-        let mut own = Own {
-            shift: V::zeros(),
-            signal: 6.0,
-        };
-        let mut cost = 0.0;
-        for _ in 0..3 {
-            own.shift = self.search(fourier, &v, own.signal);
-            self.climb(&v, &mut own);
-            let before = own.signal;
-            cost = self.level(&v, &mut own);
-            if (own.signal - before).abs() < 0.2 {
-                break;
-            }
-        }
-        (cost, own)
-    }
-
-    /// The same from a known `own` nearby, with the slopes there.
-    pub fn settle(&self, pair: &Pair, paths: [&[V]; 2], own: &mut Own) -> (f64, Slope) {
-        let k = paths.map(|p| self.blur(p));
-        let v = self.sums(pair, &k);
-        self.climb(&v, own);
-        self.level(&v, own);
-        self.slopes(pair, paths, k, own)
-    }
-
-    /// Negative log-likelihood of two blocks for movements during the exposure
-    /// given as places at evenly spread times, px, and its derivatives.
-    pub fn cost(&self, pair: &Pair, paths: [&[V]; 2], own: &Own) -> (f64, Slope) {
-        self.slopes(pair, paths, paths.map(|p| self.blur(p)), own)
-    }
-
-    fn slopes(&self, pair: &Pair, paths: [&[V]; 2], k: [Vec<C>; 2], own: &Own) -> (f64, Slope) {
-        let n = self.waves.len();
-        let (x, y) = (turns(own.shift.x), turns(own.shift.y));
-        let signal = own.signal.exp();
-        let (mut logs, mut left) = (0.0f64, 0.0f64);
-        // Per frequency: the shifted blur of B, h, K / (1 + K D) and K D.
-        let mut parts = Vec::with_capacity(n);
-        for (i, w) in self.waves.iter().enumerate() {
-            let (a, b) = (pair.a[i], pair.b[i]);
-            let kb = k[1][i] * x[w.column] * y[w.row];
-            let d = k[0][i].norm_sqr() + kb.norm_sqr();
-            let h = k[0][i].conj() * a + kb.conj() * b;
-            let kd = signal * w.power * d;
-            let g = signal * w.power / (1.0 + kd);
-            logs += (kd as f64).ln_1p();
-            left += (a.norm_sqr() + b.norm_sqr() - h.norm_sqr() * g) as f64;
-            parts.push((kb, h, g, kd));
-        }
-        let cost = logs + 2.0 * n as f64 * (left / n as f64).ln();
-        let scale = (2.0 * n as f64 / left) as f32;
-        let mut out = Slope::default();
-        let mut slopes = [vec![C::default(); n], vec![C::default(); n]];
-        for (i, (w, (kb, h, g, kd))) in self.waves.iter().zip(&parts).enumerate() {
-            let by_d = g + scale * h.norm_sqr() * g * g;
-            let by_h = h * (-2.0 * scale * g);
-            slopes[0][i] = k[0][i] * (2.0 * by_d) + pair.a[i] * by_h.conj();
-            let s = kb * (2.0 * by_d) + pair.b[i] * by_h.conj();
-            out.own.shift -= w.f * (TAU * (s.re * kb.im - s.im * kb.re));
-            slopes[1][i] = s * (x[w.column] * y[w.row]).conj();
-            out.own.signal += kd / (1.0 + kd) - scale * h.norm_sqr() * g / (1.0 + kd);
-        }
-        out.paths = [
-            self.back(paths[0], &slopes[0]),
-            self.back(paths[1], &slopes[1]),
-        ];
-        (cost, out)
-    }
 }
 
-/// Place of the highest value for shifts up to [`SHIFT`], between the px as well.
-fn peak(v: &[C]) -> V {
-    let at = |x: isize, y: isize| {
-        v[(y & (N as isize - 1)) as usize * N + (x & (N as isize - 1)) as usize].re
-    };
-    let r = SHIFT;
-    let (x, y) = (-r..=r)
-        .flat_map(|y| (-r..=r).map(move |x| (x, y)))
-        .max_by(|a, b| at(a.0, a.1).total_cmp(&at(b.0, b.1)))
-        .unwrap();
-    let top = at(x, y);
-    let part = |l: f32, r: f32| {
-        let bend = 2.0 * top - l - r;
-        if bend > 0.0 && l <= top && r <= top {
-            (r - l) / (2.0 * bend)
-        } else {
-            0.0
+/// Times of a path, as in the shader.
+const TIMES: usize = 20;
+/// Values of a job for the shader, and those it returns.
+const JOB: usize = 2 * (2 * TIMES + 2);
+const TOLD: usize = 2 * (2 * TIMES + 3);
+/// Most frequencies the shader has room for.
+const ROOM: usize = 64 * 50;
+
+/// The likelihood on the graphics processor.
+pub struct Judge {
+    gpu: Rc<Gpu>,
+    pub band: Band,
+    waves: Values,
+}
+
+/// Spectra of pairs of blocks there.
+pub struct Spectra(Values);
+
+/// Movements of both blocks of the pair `pair`, and what is known besides.
+pub struct Job {
+    pub pair: usize,
+    pub paths: [Vec<V>; 2],
+    pub own: Own,
+}
+
+/// Cost of a job with the best shift and signal, and its slopes by the paths.
+#[derive(Clone)]
+pub struct Told {
+    pub cost: f64,
+    pub own: Own,
+    pub paths: [[V; TIMES]; 2],
+}
+
+fn bytes(v: impl Iterator<Item = f32>) -> Vec<u8> {
+    v.flat_map(f32::to_le_bytes).collect()
+}
+
+impl Judge {
+    pub fn new(gpu: Rc<Gpu>) -> Self {
+        let band = Band::new();
+        assert!(band.waves.len() <= ROOM);
+        let waves = gpu.values(4 * band.waves.len());
+        let each = band.waves.iter().flat_map(|w| [w.f.x, w.f.y, w.power, 0.0]);
+        gpu.fill(&waves, &bytes(each));
+        Judge { gpu, band, waves }
+    }
+
+    pub fn hold(&self, pairs: &[&Pair]) -> Result<Spectra, String> {
+        let len = 4 * self.band.waves.len() * pairs.len();
+        if !self.gpu.holds(4 * len) {
+            return Err("too many blocks for the graphics processor".into());
         }
-    };
-    V::new(
-        x as f32 + part(at(x - 1, y), at(x + 1, y)),
-        y as f32 + part(at(x, y - 1), at(x, y + 1)),
-    )
+        let v = self.gpu.values(len);
+        let both = pairs.iter().flat_map(|p| p.a.iter().zip(&p.b));
+        self.gpu
+            .fill(&v, &bytes(both.flat_map(|(a, b)| [a.re, a.im, b.re, b.im])));
+        Ok(Spectra(v))
+    }
+
+    fn run(&self, name: &'static str, of: &Spectra, jobs: &[Job]) -> Result<Vec<Told>, String> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ask = self.gpu.values(JOB * jobs.len());
+        let each = jobs.iter().flat_map(|j| {
+            let path = j.paths.iter().flatten().flat_map(|p| [p.x, p.y]);
+            path.chain([j.own.shift.x, j.own.shift.y, j.own.signal, j.pair as f32])
+        });
+        self.gpu.fill(&ask, &bytes(each));
+        let out = self.gpu.values(TOLD * jobs.len());
+        let n = self.band.waves.len();
+        let mut params = [0; 16];
+        params[..4].copy_from_slice(&(n as u32).to_le_bytes());
+        let binds = [
+            Bind::Values(1, &self.waves),
+            Bind::Values(2, &of.0),
+            Bind::Values(3, &ask),
+            Bind::Values(4, &out),
+        ];
+        let mut run = self.gpu.batch();
+        run.inner(name, &params, jobs.len(), &binds);
+        let out = run.read(&out)?;
+        let told = out.chunks(TOLD).map(|v| {
+            let at = |k: usize| V::new(v[2 * k], v[2 * k + 1]);
+            let last = at(2 * TIMES + 2);
+            Told {
+                cost: last.x as f64 + 2.0 * n as f64 * last.y as f64,
+                own: Own {
+                    shift: at(2 * TIMES),
+                    signal: at(2 * TIMES + 1).x,
+                },
+                paths: [0, TIMES].map(|c| std::array::from_fn(|k| at(c + k))),
+            }
+        });
+        Ok(told.collect())
+    }
+
+    /// The least costs from shifts and signals anywhere, whatever the jobs say of
+    /// them, without slopes.
+    pub fn least(&self, of: &Spectra, jobs: &[Job]) -> Result<Vec<Told>, String> {
+        self.run("least", of, jobs)
+    }
+
+    /// Those from shifts and signals nearby.
+    pub fn settle(&self, of: &Spectra, jobs: &[Job]) -> Result<Vec<Told>, String> {
+        self.run("settle", of, jobs)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Derivatives of [`Band::cost`].
+    #[derive(Default)]
+    struct Slope {
+        paths: [Vec<V>; 2],
+        own: Own,
+    }
+
+    /// Turn of every row or column of a spectrum by a movement.
+    fn turns(d: f32) -> [C; N] {
+        let step = C::from_polar(1.0, TAU * d / N as f32);
+        let mut out = [C::new(1.0, 0.0); N];
+        for k in 1..N / 2 {
+            out[k] = out[k - 1] * step;
+            out[N - k] = out[k].conj();
+        }
+        out[N / 2] = (out[N / 2 - 1] * step).conj();
+        out
+    }
+
+    /// The same as in the shader, for the known shift and signal.
+    impl Band {
+        /// Mean turn of every frequency along a path.
+        fn blur(&self, path: &[V]) -> Vec<C> {
+            let mean = |w: &Wave| -> C {
+                let turn = |d: &V| C::from_polar(1.0, TAU * w.f.dot(d));
+                path.iter().map(turn).sum::<C>() / path.len() as f32
+            };
+            self.waves.iter().map(mean).collect()
+        }
+
+        /// Derivative by the path from the one by its [`Self::blur`].
+        fn back(&self, path: &[V], slope: &[C]) -> Vec<V> {
+            let one = |d: &V| -> V {
+                let part = |(w, g): (&Wave, &C)| {
+                    w.f * (g.conj() * C::from_polar(1.0, TAU * w.f.dot(d))).im
+                };
+                let sum: V = self.waves.iter().zip(slope).map(part).sum();
+                sum * (-TAU / path.len() as f32)
+            };
+            path.iter().map(one).collect()
+        }
+
+        /// Negative log-likelihood of two blocks for movements during the exposure
+        /// given as places at evenly spread times, px, and its derivatives.
+        fn cost(&self, pair: &Pair, paths: [&[V]; 2], own: &Own) -> (f64, Slope) {
+            let k = paths.map(|p| self.blur(p));
+            let n = self.waves.len();
+            let (x, y) = (turns(own.shift.x), turns(own.shift.y));
+            let signal = own.signal.exp();
+            let (mut logs, mut left) = (0.0f64, 0.0f64);
+            // Per frequency: the shifted blur of B, h, K / (1 + K D) and K D.
+            let mut parts = Vec::with_capacity(n);
+            for (i, w) in self.waves.iter().enumerate() {
+                let (a, b) = (pair.a[i], pair.b[i]);
+                let kb = k[1][i] * x[w.column] * y[w.row];
+                let d = k[0][i].norm_sqr() + kb.norm_sqr();
+                let h = k[0][i].conj() * a + kb.conj() * b;
+                let kd = signal * w.power * d;
+                let g = signal * w.power / (1.0 + kd);
+                logs += (kd as f64).ln_1p();
+                left += (a.norm_sqr() + b.norm_sqr() - h.norm_sqr() * g) as f64;
+                parts.push((kb, h, g, kd));
+            }
+            let cost = logs + 2.0 * n as f64 * (left / n as f64).ln();
+            let scale = (2.0 * n as f64 / left) as f32;
+            let mut out = Slope::default();
+            let mut slopes = [vec![C::default(); n], vec![C::default(); n]];
+            for (i, (w, (kb, h, g, kd))) in self.waves.iter().zip(&parts).enumerate() {
+                let by_d = g + scale * h.norm_sqr() * g * g;
+                let by_h = h * (-2.0 * scale * g);
+                slopes[0][i] = k[0][i] * (2.0 * by_d) + pair.a[i] * by_h.conj();
+                let s = kb * (2.0 * by_d) + pair.b[i] * by_h.conj();
+                out.own.shift -= w.f * (TAU * (s.re * kb.im - s.im * kb.re));
+                slopes[1][i] = s * (x[w.column] * y[w.row]).conj();
+                out.own.signal += kd / (1.0 + kd) - scale * h.norm_sqr() * g / (1.0 + kd);
+            }
+            out.paths = [
+                self.back(paths[0], &slopes[0]),
+                self.back(paths[1], &slopes[1]),
+            ];
+            (cost, out)
+        }
+    }
 
     /// Noise of a fixed seed, about -1 to 1.
     fn noise() -> impl FnMut() -> f32 {
@@ -520,6 +393,57 @@ mod tests {
         let b = scene.iter().zip(&k[1]).zip(&band.waves);
         let b = b.map(|((s, k), w)| s * k * turn(w) + n() * 0.02).collect();
         Pair { a, b }
+    }
+
+    #[test]
+    fn the_graphics_processor_agrees() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let judge = Judge::new(Rc::new(gpu));
+        let band = &judge.band;
+        let p = line(V::new(9.0, -4.0), V::new(2.0, 5.0));
+        let q = line(V::new(-3.0, 6.0), V::zeros());
+        let shifts = [V::new(2.7, -3.4), V::new(-0.3, 0.8), V::new(7.2, 0.1)];
+        let pairs = shifts.map(|s| seen(band, [&p, &q], s));
+        let held = judge.hold(&pairs.each_ref()).unwrap();
+        let jobs = |q: &[V], own: [Own; 3]| {
+            own.iter()
+                .enumerate()
+                .map(|(pair, own)| Job {
+                    pair,
+                    paths: [p.clone(), q.to_vec()],
+                    own: *own,
+                })
+                .collect::<Vec<_>>()
+        };
+        let found = judge.least(&held, &jobs(&q, [Own::default(); 3])).unwrap();
+        for (found, shift) in found.iter().zip(&shifts) {
+            assert!((found.own.shift - shift).norm() < 0.05, "{:?}", found.own);
+        }
+        // Away from the truth, where the slopes are not zero.
+        let q = line(V::new(-2.0, 5.0), V::new(1.0, 0.0));
+        let near = std::array::from_fn(|k| found[k].own);
+        let found = judge.settle(&held, &jobs(&q, near)).unwrap();
+        for (found, pair) in found.iter().zip(&pairs) {
+            let (cost, slope) = band.cost(pair, [&p, &q], &found.own);
+            assert!((found.cost - cost).abs() < 0.2, "{} {cost}", found.cost);
+            // Nothing nearby is better.
+            for (x, y, signal) in [(0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.0, 0.0, 0.1)] {
+                for side in [-1.0, 1.0] {
+                    let mut own = found.own;
+                    own.shift += V::new(x, y) * side;
+                    own.signal += signal * side;
+                    assert!(band.cost(pair, [&p, &q], &own).0 > cost, "{own:?}");
+                }
+            }
+            for (a, b) in found.paths.iter().zip(&slope.paths) {
+                let size = b.iter().map(|b| b.norm()).fold(0.0, f32::max);
+                for (a, b) in a.iter().zip(b) {
+                    assert!((a - b).norm() < 0.01 * size, "{a} {b} {size}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -567,20 +491,6 @@ mod tests {
             let signal = own.signal + e;
             band.cost(&pair, [&p, &q], &Own { signal, ..own }).0
         });
-    }
-
-    #[test]
-    fn least_finds_shift_and_signal() {
-        let (band, fourier) = (Band::new(), Fourier::new());
-        let p = line(V::new(9.0, -4.0), V::new(2.0, 5.0));
-        let q = line(V::new(-3.0, 6.0), V::zeros());
-        let pair = seen(&band, [&p, &q], V::new(2.7, -3.4));
-        let (cost, own) = band.least(&fourier, &pair, [&p, &q]);
-        assert!((own.shift - V::new(2.7, -3.4)).norm() < 0.05, "{own:?}");
-        let (same, slope) = band.cost(&pair, [&p, &q], &own);
-        // Single precision; exposures differ by hundreds.
-        assert!((cost - same).abs() < 20.0, "{cost} {same}");
-        assert!(slope.own.signal.abs() < 30.0, "{:?}", slope.own);
     }
 
     #[test]

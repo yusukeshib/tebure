@@ -5,8 +5,7 @@
 //! rotation with two knots per frame is added. It comes from the blur that
 //! neighbouring frames have of the same scene, see [`crate::inner`], and from the
 //! points followed, whose places are means over the exposure.
-use crate::blur::rows;
-use crate::inner::{Band, Fourier, Own};
+use crate::inner::{Job, Judge, Own, Spectra, Told};
 use crate::lens::Lens;
 use crate::shutter::{Block, TIMES, during, moment};
 use crate::so3::{M3, V3, skew};
@@ -127,12 +126,9 @@ struct Hold {
     weights: [f64; NEAR],
 }
 
-/// Cost of a block, its derivative by the path of both frames, and what else was
-/// unknown about it.
-type Told = (f64, [Vec<Vector2<f32>>; 2], Own);
-
 struct Problem<'a> {
-    band: Band,
+    judge: &'a Judge,
+    spectra: Spectra,
     /// Blocks of each pair of frames.
     pairs: Vec<std::ops::Range<usize>>,
     seen: Vec<Seen<'a>>,
@@ -159,29 +155,25 @@ impl Side {
 }
 
 impl Problem<'_> {
-    /// Costs of the blocks `of`, with `more` of the [`mode`]s, px.
-    fn tell(
-        &self,
-        of: std::ops::Range<usize>,
-        own: &[Own],
-        knots: &[V3],
-        more: Modes,
-    ) -> Vec<Told> {
-        let mut out: Vec<Option<Told>> = vec![None; of.len()];
+    /// Every block with `more` of the [`mode`]s, px.
+    fn jobs(&self, own: &[Own], knots: &[V3], more: Modes) -> Vec<Job> {
         let more = [0, 4].map(|c| [0, 2].map(|k| P2::new(more[c + k], more[c + k + 1])));
-        rows(&mut out, 1, |k, out| {
-            let k = of.start + k;
-            let s = &self.seen[k];
-            let p = [0, 1].map(|c| s.sides[c].path(knots, more[c]));
-            let mut own = own[k];
-            let (cost, slope) = self.band.settle(&s.block.pair, [&p[0], &p[1]], &mut own);
-            out[0] = Some((cost, slope.paths, own));
-        });
-        out.into_iter().flatten().collect()
+        let one = |(pair, s): (usize, &Seen)| Job {
+            pair,
+            paths: [0, 1].map(|c| s.sides[c].path(knots, more[c])),
+            own: own[pair],
+        };
+        self.seen.iter().enumerate().map(one).collect()
+    }
+
+    /// Their costs.
+    fn tell(&self, own: &[Own], knots: &[V3], more: Modes) -> Result<Vec<Told>, String> {
+        self.judge
+            .settle(&self.spectra, &self.jobs(own, knots, more))
     }
 
     /// Cost of the knots, given in px, and its derivative.
-    fn cost(&self, x: &[V3], weight: f64, own: &mut Vec<Own>) -> (f64, Vec<V3>) {
+    fn cost(&self, x: &[V3], weight: f64, own: &mut Vec<Own>) -> Result<(f64, Vec<V3>), String> {
         let knots: Vec<V3> = x.iter().map(|v| v * self.unit).collect();
         let prior = self.size.map(|s| 1.0 / (s * s));
         let mut cost: f64 = x
@@ -198,10 +190,10 @@ impl Problem<'_> {
                 *s += g * *w;
             }
         }
-        let told = self.tell(0..self.seen.len(), own, &knots, Modes::zeros());
-        for ((c, paths, _), s) in told.iter().zip(&self.seen) {
-            cost += weight * c;
-            for (g, side) in paths.iter().zip(&s.sides) {
+        let told = self.tell(own, &knots, Modes::zeros())?;
+        for (told, s) in told.iter().zip(&self.seen) {
+            cost += weight * told.cost;
+            for (g, side) in told.paths.iter().zip(&s.sides) {
                 for (g, w) in g.iter().zip(&side.weights) {
                     let g = side.turn.transpose() * g.cast::<f64>() * weight;
                     for (s, w) in slope[side.first..].iter_mut().zip(w) {
@@ -210,11 +202,11 @@ impl Problem<'_> {
                 }
             }
         }
-        *own = told.into_iter().map(|t| t.2).collect();
+        *own = told.into_iter().map(|t| t.own).collect();
         for (s, x) in slope.iter_mut().zip(x) {
             *s = *s * self.unit + x.component_mul(&prior);
         }
-        (cost, slope)
+        Ok((cost, slope))
     }
 
     /// Curvature of the likelihood of each pair of frames by the modes of both,
@@ -222,24 +214,26 @@ impl Problem<'_> {
     /// neighbouring frequencies and imperfect pictures make it too sure of
     /// itself. That curvature and the scatter of the blocks' slopes would
     /// otherwise be equal (Godambe information).
-    fn curvature(&self, x: &[V3], own: &[Own]) -> (Vec<Bend>, Option<f64>) {
+    fn curvature(&self, x: &[V3], own: &[Own]) -> Result<(Vec<Bend>, Option<f64>), String> {
         const STEP: f64 = 0.1;
         let knots: Vec<V3> = x.iter().map(|v| v * self.unit).collect();
-        let slopes = |v: Modes| -> Vec<Modes> {
+        let slopes = |v: Modes| -> Result<Vec<Modes>, String> {
             let along = |g: &[Vector2<f32>], m: usize| -> P2 {
                 let part = |(k, g): (usize, &Vector2<f32>)| g.cast::<f64>() * mode(k)[m];
                 g.iter().enumerate().map(part).sum()
             };
-            self.tell(0..self.seen.len(), own, &knots, v)
+            let told = self.tell(own, &knots, v)?;
+            Ok(told
                 .iter()
-                .map(|(_, paths, _)| {
-                    let parts = paths.iter().flat_map(|g| [along(g, 0), along(g, 1)]);
+                .map(|t| {
+                    let parts = t.paths.iter().flat_map(|g| [along(g, 0), along(g, 1)]);
                     Modes::from_iterator(parts.flat_map(|p| [p.x, p.y]))
                 })
-                .collect()
+                .collect())
         };
-        let here = slopes(Modes::zeros());
-        let there: [_; 8] = std::array::from_fn(|k| slopes(Modes::ith(k, STEP)));
+        let here = slopes(Modes::zeros())?;
+        let there: Result<Vec<_>, _> = (0..8).map(|k| slopes(Modes::ith(k, STEP))).collect();
+        let there: [_; 8] = there?.try_into().unwrap();
         let mut found = Vec::new();
         let bends = self.pairs.iter().map(|of| {
             let sum = |v: &[Modes]| v[of.clone()].iter().sum::<Modes>();
@@ -263,7 +257,7 @@ impl Problem<'_> {
         });
         let bends = bends.collect();
         found.sort_by(f64::total_cmp);
-        (bends, found.get(found.len() / 2).map(|w| f64::min(*w, 1.0)))
+        Ok((bends, found.get(found.len() / 2).map(|w| f64::min(*w, 1.0))))
     }
 
     /// Second derivative of the cost with the expected size of the correction.
@@ -273,38 +267,6 @@ impl Problem<'_> {
             a[(k, k)] += 1.0 / self.size[k % 3].powi(2);
         }
         a.cholesky()
-    }
-
-    /// How large the correction usually is, from the data (evidence of the
-    /// quadratic cost around `x`, MacKay 1992): where the poses already describe
-    /// the movement, noise is not taken for a correction.
-    fn judge(&mut self, x: &[V3], slope: &[V3], data: &DMatrix<f64>) {
-        let flat =
-            |v: &[V3]| DVector::from_iterator(3 * v.len(), v.iter().flat_map(|v| [v.x, v.y, v.z]));
-        let own: Vec<V3> = x
-            .iter()
-            .map(|v| v.component_div(&self.size.component_mul(&self.size)))
-            .collect();
-        let b = data * flat(x) - flat(slope) + flat(&own);
-        for _ in 0..50 {
-            let Some(shape) = self.shape(data) else {
-                return;
-            };
-            let (best, spread) = (shape.solve(&b), shape.inverse());
-            let mut next = V3::zeros();
-            for axis in 0..3 {
-                let of = || (axis..best.len()).step_by(3);
-                let left: f64 = of().map(|k| spread[(k, k)]).sum::<f64>() / self.size[axis].powi(2);
-                let known = (of().count() as f64 - left).max(1e-6);
-                let square: f64 = of().map(|k| best[k].powi(2)).sum();
-                next[axis] = (square / known).sqrt().clamp(1e-3, PRIOR);
-            }
-            let change = next.component_div(&self.size).map(|c| c.ln().abs()).max();
-            self.size = next;
-            if change < 0.02 {
-                break;
-            }
-        }
     }
 
     /// Approximate second derivative of the cost by the knots, px, without the
@@ -354,7 +316,7 @@ impl Problem<'_> {
         own: &mut Vec<Own>,
         shape: &Shape,
         rounds: usize,
-    ) {
+    ) -> Result<(), String> {
         /// No step moves a knot further than this, px.
         const FAR: f64 = 5.0;
         let dot = |a: &[V3], b: &[V3]| a.iter().zip(b).map(|(a, b)| a.dot(b)).sum::<f64>();
@@ -362,7 +324,7 @@ impl Problem<'_> {
             a.iter().zip(b).map(|(a, b)| a + b * s).collect()
         };
         let mut past: Vec<(Vec<V3>, Vec<V3>, f64)> = Vec::new();
-        let (mut cost, mut slope) = self.cost(x, weight, own);
+        let (mut cost, mut slope) = self.cost(x, weight, own)?;
         for _ in 0..rounds {
             let mut d: Vec<V3> = slope.iter().map(|g| -g).collect();
             let mut parts = Vec::new();
@@ -388,7 +350,7 @@ impl Problem<'_> {
             for _ in 0..8 {
                 let to = add(x, &d, step);
                 let mut theirs = own.clone();
-                let (c, g) = self.cost(&to, weight, &mut theirs);
+                let (c, g) = self.cost(&to, weight, &mut theirs)?;
                 if c <= cost + 1e-4 * step * down {
                     next = Some((to, c, g, theirs));
                     break;
@@ -413,6 +375,7 @@ impl Problem<'_> {
                 break;
             }
         }
+        Ok(())
     }
 }
 
@@ -425,7 +388,8 @@ pub fn estimate(
     e: &[f64],
     m: &Motion,
     first: usize,
-) -> Vec<Inner> {
+    judge: &Judge,
+) -> Result<Vec<Inner>, String> {
     let frames = e.len();
     let n = RATE * (frames + 1) + 4;
     let time = |k: usize, y: f64| k as f64 + m.readout * (y / m.height as f64 - 0.5);
@@ -508,44 +472,41 @@ pub fn estimate(
     }
     let mut x = vec![V3::zeros(); n];
     if !seen.is_empty() {
-        let mut p = Problem {
-            band: Band::new(),
+        let p = Problem {
+            judge,
+            spectra: judge.hold(
+                &seen
+                    .iter()
+                    .map(|s: &Seen| &s.block.pair)
+                    .collect::<Vec<_>>(),
+            )?,
             pairs,
             seen,
             holds,
             unit: 1.0 / m.lens.f,
             size: V3::repeat(PRIOR),
         };
-        let fourier = Fourier::new();
-        let mut own = vec![Own::default(); p.seen.len()];
-        rows(&mut own, 1, |k, own| {
-            let s = &p.seen[k];
-            let paths = [&*s.sides[0].base, &*s.sides[1].base];
-            own[0] = p.band.least(&fourier, &s.block.pair, paths).1;
-        });
-        // Share and size are only right near the solution; the first share is of
-        // the usual size.
+        let nothing = vec![Own::default(); p.seen.len()];
+        let jobs = p.jobs(&nothing, &x, Modes::zeros());
+        let told = judge.least(&p.spectra, &jobs)?;
+        let mut own: Vec<Own> = told.into_iter().map(|t| t.own).collect();
+        // The share is only right near the solution; the first one is of the usual
+        // size.
         let mut share = 0.01;
         for (turn, rounds) in [10, 15, 10].into_iter().enumerate() {
-            let (bends, found) = p.curvature(&x, &own);
+            let (bends, found) = p.curvature(&x, &own)?;
             if turn > 0 {
                 share = found.unwrap_or(share);
             }
             let data = p.data(n, &bends, share);
-            if turn > 0 {
-                p.size = V3::repeat(PRIOR);
-                let slope = p.cost(&x, share, &mut own).1;
-                p.judge(&x, &slope, &data);
-            }
             if let Some(shape) = p.shape(&data) {
-                p.lower(&mut x, share, &mut own, &shape, rounds);
+                p.lower(&mut x, share, &mut own, &shape, rounds)?;
             }
         }
         x.iter_mut().for_each(|x| *x *= p.unit);
     }
-    (0..frames)
-        .map(|k| Inner(std::array::from_fn(|j| x[RATE * k + j])))
-        .collect()
+    let of = |k: usize| Inner(std::array::from_fn(|j| x[RATE * k + j]));
+    Ok((0..frames).map(of).collect())
 }
 
 #[cfg(test)]

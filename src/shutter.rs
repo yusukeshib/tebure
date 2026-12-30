@@ -4,7 +4,7 @@
 //! was open is not. It is the one that makes two frames most likely as pictures
 //! of one scene, see [`crate::inner`].
 use crate::blur::rows;
-use crate::inner::{Band, Fourier, N, Pair};
+use crate::inner::{Fourier, Job, Judge, N, Own, Pair};
 use crate::warp::{NODES, Paths};
 use nalgebra::{Matrix2, Vector2};
 
@@ -62,7 +62,8 @@ pub fn evidence(
     (w, h): (usize, usize),
     paths: [&Paths; 2],
     scale: f64,
-) -> Option<Vec<Block>> {
+    judge: &Judge,
+) -> Result<Option<Vec<Block>>, String> {
     let places: Vec<(usize, usize)> = (8..(h + 1).saturating_sub(N + 8))
         .step_by(N)
         .flat_map(|y| {
@@ -72,9 +73,9 @@ pub fn evidence(
         })
         .collect();
     if places.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (fourier, band) = (Fourier::new(), Band::new());
+    let (fourier, band) = (Fourier::new(), &judge.band);
     let mut found: Vec<Option<Block>> = places.iter().map(|_| None).collect();
     rows(&mut found, 1, |k, out| {
         let (x, y) = places[k];
@@ -95,21 +96,31 @@ pub fn evidence(
         let back = turn.try_inverse().unwrap_or_else(Matrix2::identity);
         let q = paths[1].during(there(middle)).map(|d| back * d);
         let [p, q] = [p, q].map(|p| p.map(|d| d / scale));
-        let costs = std::array::from_fn(|k| {
-            let e = exposure(k);
-            band.least(&fourier, &seen, [&during(&p, e), &during(&q, e)])
-                .0
-        });
         out[0] = Some(Block {
             pair: seen,
             at: [middle, there(middle)],
             nodes: [p, q],
             turn: [Matrix2::identity(), back].map(|m| m / scale),
-            costs,
+            costs: [0.0; EXPOSURES],
         });
     });
-    let found: Vec<Block> = found.into_iter().flatten().collect();
-    (!found.is_empty()).then_some(found)
+    let mut found: Vec<Block> = found.into_iter().flatten().collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let spectra = judge.hold(&found.iter().map(|b| &b.pair).collect::<Vec<_>>())?;
+    let each = found.iter().enumerate().flat_map(|(pair, b)| {
+        (0..EXPOSURES).map(move |k| Job {
+            pair,
+            paths: b.nodes.each_ref().map(|p| during(p, exposure(k))),
+            own: Own::default(),
+        })
+    });
+    let told = judge.least(&spectra, &each.collect::<Vec<_>>())?;
+    for (b, told) in found.iter_mut().zip(told.chunks(EXPOSURES)) {
+        b.costs = std::array::from_fn(|k| told[k].cost);
+    }
+    Ok(Some(found))
 }
 
 /// Share of the evidence that counts at the exposures `at`. What is wrong with
@@ -196,7 +207,9 @@ fn likely(sums: &[Costs], weight: f64) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::Gpu;
     use std::f32::consts::TAU;
+    use std::rc::Rc;
 
     #[test]
     fn exposure_follows_the_evidence_and_rarely_changes() {
@@ -231,6 +244,10 @@ mod tests {
 
     #[test]
     fn exposure_shows_in_the_blur_of_two_frames() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let judge = Judge::new(Rc::new(gpu));
         // A scene of random waves; blur along a straight line weakens each by
         // a sinc.
         let mut seed = 7u64;
@@ -270,7 +287,8 @@ mod tests {
             let pair: Vec<[f32; 2]> = (0..w * h)
                 .map(|k| [0, 1].map(|c| blurred(k % w, k / w, moves[c]) + noise[2 * k + c]))
                 .collect();
-            let v = evidence(&pair, (w, h), [&paths[0], &paths[1]], 2.0).unwrap();
+            let v = evidence(&pair, (w, h), [&paths[0], &paths[1]], 2.0, &judge);
+            let v = v.unwrap().unwrap();
             let v: Vec<f64> = (0..EXPOSURES)
                 .map(|k| v.iter().map(|b| b.costs[k]).sum())
                 .collect();

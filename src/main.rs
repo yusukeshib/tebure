@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 use tebure::blur::{Colour, Frame, Repair};
 use tebure::draw::{Painter, Picture};
 use tebure::gpu::Gpu;
+use tebure::inner::Judge;
 use tebure::knots::{Inner, estimate};
 use tebure::motion::{Hints, MotionFile, Source, VERSION, analyze};
 use tebure::shutter::{Block, sequence};
@@ -893,6 +894,7 @@ fn exposures(
     };
     let format = Format::holding(name).unwrap();
     // Of its own, as these frames are smaller than those to repair.
+    let judge = Judge::new(gpu.clone());
     let mut repair = Repair::new(gpu, (q.width, q.height), colour.stored_as(&format, size));
     let r = Reader::open(input, m.span, size, true, &format).map_err(Fail::Input)?;
     let say = progress();
@@ -913,7 +915,7 @@ fn exposures(
             let end = shot.first + shot.frames;
             done = done.max(shot.first);
             if let (Some(_), Some(l), true) = (&f.paths, &last, i > shot.first) {
-                blocks[i] = repair.compare(i, [l, &f]).map_err(Fail::Output)?;
+                blocks[i] = repair.compare(i, [l, &f], &judge).map_err(Fail::Output)?;
                 let of = |v: &Vec<Block>| v.iter().map(|b| b.costs).collect::<Vec<_>>();
                 costs[i] = blocks[i].as_ref().map(of);
             }
@@ -927,7 +929,8 @@ fn exposures(
                 exposure[done..to].copy_from_slice(&e[done - shot.first..to - shot.first]);
                 if let Some(q) = &shot.motion {
                     let (e, k) = (&e[from - shot.first..], from - shot.first);
-                    let r = estimate(&blocks[from..=i], &paths[from..=i], e, q, k);
+                    let r = estimate(&blocks[from..=i], &paths[from..=i], e, q, k, &judge);
+                    let r = r.map_err(Fail::Output)?;
                     let r = r.into_iter().skip(done - from).map(Some);
                     inner[done..to].iter_mut().zip(r).for_each(|(o, r)| *o = r);
                 }

@@ -9,6 +9,7 @@
 use crate::draw::{GROUP, ROW};
 use crate::follow::Follower;
 use crate::gpu::{Batch, Bind, Gpu, Image, Params, Stage, Started, Values};
+use crate::inner::Judge;
 use crate::shutter;
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
@@ -447,6 +448,7 @@ impl Repair {
         &mut self,
         at: usize,
         frames: [&Frame; 2],
+        judge: &Judge,
     ) -> Result<Option<Vec<shutter::Block>>, String> {
         self.know(at - 1, frames[0])?;
         self.know(at, frames[1])?;
@@ -466,7 +468,7 @@ impl Repair {
             }
         });
         let paths = [at - 1, at].map(|j| &*self.known[&j].paths);
-        Ok(shutter::evidence(&pair, (hw, hh), paths, 2.0))
+        shutter::evidence(&pair, (hw, hh), paths, 2.0, judge)
     }
 
     /// Starts to follow things from frame `i` to the frames around.
