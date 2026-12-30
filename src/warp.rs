@@ -870,6 +870,40 @@ impl Paths {
             .collect()
     }
 
+    /// How much of the light of a pixel returns to it when it is spread over
+    /// `n` samples along the way of the exposure `e` and back, on average.
+    pub fn overlap(&self, e: f64, n: usize) -> f64 {
+        // Bilinear reading and its reverse together are a cubic B-spline.
+        let near = |x: f64| {
+            let x = x.abs();
+            if x < 1.0 {
+                2.0 / 3.0 - x * x * (1.0 - x / 2.0)
+            } else {
+                (2.0 - x).max(0.0).powi(3) / 6.0
+            }
+        };
+        let places = self.real[0].len();
+        let sum: f64 = (0..places)
+            .map(|j| {
+                let at = |i: usize| {
+                    let t = ((i as f64 + 0.5) / n as f64 - 0.5) * e;
+                    let z = (t + 0.5) * (NODES - 1) as f64;
+                    let k = (z as usize).min(NODES - 2);
+                    let (a, b) = (self.real[k][j], self.real[k + 1][j]);
+                    a + (b - a) * (z - k as f64)
+                };
+                let p: Vec<P2> = (0..n).map(at).collect();
+                let one = |a: &P2| {
+                    p.iter()
+                        .map(|b| near(a.x - b.x) * near(a.y - b.y))
+                        .sum::<f64>()
+                };
+                p.iter().map(one).sum::<f64>()
+            })
+            .sum();
+        sum / (places * n * n) as f64
+    }
+
     /// Size of the difference between the wanted movement and the real one.
     pub fn wrong(&self, exposure: f64) -> f64 {
         let of = |j: usize| size(exposure, &|k| self.wanted[k][j] - self.real[k][j]);
@@ -949,15 +983,13 @@ impl Grid<'_> {
 impl Warp {
     /// Movement of the picture during frame `i`.
     pub fn paths(&self, i: usize) -> Paths {
-        const MARGIN: usize = 10;
         // No blur is this long; far outside the picture the lens model may fail.
         const FAR: f64 = 400.0;
         let size = (
             (self.m.width as f64 / CELL).ceil() as usize + 1,
             (self.m.height as f64 / CELL).ceil() as usize + 1,
         );
-        let wide = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
-        let (at, around) = (Grid::points(size, 0), Grid::points(wide, MARGIN));
+        let at = Grid::points(size, 0);
         let time = |k: usize| k as f64 / (NODES - 1) as f64 - 0.5;
         let tidy = |d: P2| {
             let n = d.norm();
@@ -973,11 +1005,31 @@ impl Warp {
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             })
         };
-        // The scene of the output frame in the source at every time.
-        let views = each(NODES, &|k| self.across(i, i as f64 + time(k), &around));
+        // The scene of the output frame in the source at every time. A large shake
+        // moves the edge of the source far out of the output frame, and all of the
+        // source has to be on the grid.
+        let mut margin = 10;
+        let (wide, views) = loop {
+            let wide = (size.0 + 2 * margin, size.1 + 2 * margin);
+            let around = Grid::points(wide, margin);
+            let views = each(NODES, &|k| self.across(i, i as f64 + time(k), &around));
+            let holds = |v: &Vec<P2>| {
+                let v = Grid {
+                    size: wide,
+                    margin,
+                    v,
+                };
+                at.iter()
+                    .all(|s| (v.at(&v.inverse(s, self.zoom[i])) - s).norm() < 0.1)
+            };
+            if margin >= 80 || views.iter().all(holds) {
+                break (wide, views);
+            }
+            margin *= 2;
+        };
         let grid = |v| Grid {
             size: wide,
-            margin: MARGIN,
+            margin,
             v,
         };
         let view = grid(&views[NODES / 2]);
@@ -1089,4 +1141,56 @@ fn cubic<T: Sample>(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Option<f3
         }
     }
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At its middle a frame shows what it shows, up to the borders.
+    #[test]
+    fn a_large_shake_moves_nothing_at_the_middle_of_a_frame() {
+        let n = 20;
+        let turn = |i: usize| {
+            let r = exp(&V3::new(0.0, 0.05 * i as f64, 0.0));
+            std::array::from_fn(|i| std::array::from_fn(|j| r[(i, j)]))
+        };
+        let motion = Motion {
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            lens: Lens {
+                f: 900.0,
+                k1: -0.05,
+                k2: 0.01,
+                cx: 640.0,
+                cy: 360.0,
+            },
+            readout: 0.5,
+            rotation: (0..n).map(turn).collect(),
+            position: vec![[0.0; 3]; n],
+            points: Vec::new(),
+            support: vec![1.0; n],
+            turns: None,
+            pulls: Vec::new(),
+        };
+        let options = Options {
+            stabilize: Stabilize::Lock(Some(0)),
+            rectilinear: false,
+            max_zoom: 1.05,
+            black: true,
+            dynamic: false,
+            rotation: false,
+            area: (1280.0, 720.0),
+        };
+        let warp = Warp::new(motion, &options).unwrap_or_else(|z| panic!("needs {z}"));
+        let i = 10;
+        let centre = P2::new(640.0, 360.0);
+        let shift = (warp.across(i, i as f64, &[centre])[0] - centre).norm();
+        assert!(shift > 320.0, "{shift}");
+        let paths = warp.paths(i);
+        let most = paths.real[NODES / 2].iter().map(|d| d.norm());
+        let most = most.fold(0.0, f64::max);
+        assert!(most < 0.5, "{most}");
+    }
 }

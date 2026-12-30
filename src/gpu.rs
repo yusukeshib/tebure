@@ -402,7 +402,10 @@ impl Batch<'_> {
             },
         }));
         // Kernels without parameters do not have the first binding.
-        if matches!(name, "copy" | "dual" | "base" | "halve" | "slope") {
+        if matches!(
+            name,
+            "base" | "halve" | "slope" | "first" | "far" | "bend" | "noise"
+        ) {
             entries.remove(0);
         }
         let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {

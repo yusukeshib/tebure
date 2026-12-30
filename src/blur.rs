@@ -26,8 +26,12 @@ const STEP: usize = 4;
 /// Scales for following. Things move little against the scenery laid on them;
 /// larger ones would only find the scenery.
 const LEVELS: usize = 4;
-const ROUNDS: usize = 30;
-const SMOOTH: f32 = 0.004;
+/// Estimates of the scene, each with the weights and the error from the one
+/// before, and steps towards each.
+const ROUNDS: usize = 2;
+const STEPS: usize = 15;
+/// Error of a frame at the start, in 8-bit levels.
+const ERROR: f32 = 2.0;
 /// Below the first length (px) of wrong blur a frame stays as it is, above the
 /// second the repair is complete.
 const VISIBLE: (f64, f64) = (0.7, 1.4);
@@ -735,6 +739,8 @@ impl Repair {
         Ok(Some(colour.add(&self.gpu, frame, all, (w, h), fine)))
     }
 
+    /// The change of the light of frame `at`, `source`: the mean of the scenes
+    /// that explain it, exposed by the steady camera instead of the real one.
     fn solve(&self, at: usize, e: f64, blur: f64, things: &Things, source: &Image) -> Image {
         let (gpu, known) = (&self.gpu, &self.known[&at]);
         let (w, h) = self.size;
@@ -751,73 +757,138 @@ impl Repair {
         };
         let groups = [w.div_ceil(8), h.div_ceil(8)];
         let new = || gpu.image(w, h);
-        let (frame, t, y) = (new(), new(), new());
-        let (mut x, z, mut x2) = (new(), new(), new());
-        let (mut px, mut py, mut qx, mut qy) = (new(), new(), new(), new());
-        use Bind::Image as I;
+        let (frame, t, scene) = (new(), new(), new());
+        let (mut way, mut next) = (new(), new());
+        let (unsure, soft) = (new(), new());
+        use Bind::{Image as I, Sampler, Values as V};
+        let all = || gpu.values(4 * w * h);
+        let (x, rest, heavy, pressed) = (all(), all(), all(), all());
+        let firm = gpu.values(w * h);
+        let parts = gpu.values(4 * groups[0] * groups[1]);
+        let state = gpu.values(8);
+        let error = (ERROR / 255.0).powi(2);
+        let start = [error, error, error, error, 0.0, 0.0, 0.0, 0.0];
+        gpu.fill(&state, &start.map(f32::to_le_bytes).concat());
         let mut run = gpu.batch();
-        let soft = Params {
-            r: 12,
-            gain: SMOOTH,
+        let near = Params { r: 12, ..p };
+        run.run("blur_x", &near, groups, &[I(2, source), I(8, &t)]);
+        let binds = [I(2, &t), I(3, source), I(8, &frame)];
+        run.run("weigh", &near, groups, &binds);
+        let binds = [I(3, &frame), V(14, &x), V(19, &state), V(20, &firm)];
+        run.run("open", &p, groups, &binds);
+        let p = Params {
+            gain: known.paths.overlap(e, n as usize) as f32,
             ..p
         };
-        run.run("blur_x", &soft, groups, &[I(2, source), I(8, &t)]);
-        run.run(
-            "weigh",
-            &soft,
-            groups,
-            &[I(2, &t), I(3, source), I(8, &frame)],
-        );
-        run.run("copy", &p, groups, &[I(2, source), I(8, &x), I(9, &z)]);
-        let mut t0 = 1.0f64;
-        for _ in 0..ROUNDS {
+        let real = &known.real;
+        let (gw, gh) = things.size;
+        let ways = gpu.image(gw, gh * n as usize);
+        let binds = [Sampler, I(4, map), I(6, real), I(8, &ways)];
+        run.run("trace", &p, self::groups(gw, gh * n as usize), &binds);
+        for round in 0..ROUNDS {
+            let light = if round == 0 { source } else { &scene };
             let binds = [
-                Bind::Sampler,
-                I(2, &z),
+                Sampler,
+                I(2, light),
                 I(3, &frame),
                 I(4, map),
-                I(6, &known.real),
+                I(21, &ways),
                 I(8, &t),
+                V(19, &state),
             ];
             run.run("residual", &p, groups, &binds);
             let binds = [
-                Bind::Sampler,
+                Sampler,
                 I(2, &t),
-                I(3, &z),
-                I(4, map),
-                I(6, &known.real),
-                I(8, &y),
+                I(21, &ways),
+                I(8, &way),
+                V(14, &x),
+                V(15, &rest),
+                V(16, &heavy),
+                V(18, &parts),
+                V(19, &state),
+                V(20, &firm),
             ];
-            run.run("back", &p, groups, &binds);
-            for _ in 0..2 {
+            run.run("begin", &p, groups, &binds);
+            let sums = [V(18, &parts), V(19, &state)];
+            run.run("first", &p, [1, 1], &sums);
+            for _ in 0..STEPS {
                 let binds = [
-                    I(2, &y),
-                    I(3, &px),
-                    I(4, &py),
-                    I(5, &frame),
-                    I(8, &qx),
-                    I(9, &qy),
+                    Sampler,
+                    I(2, &way),
+                    I(3, &frame),
+                    I(4, map),
+                    I(21, &ways),
+                    I(8, &t),
+                    V(19, &state),
                 ];
-                run.run("dual", &p, groups, &binds);
-                std::mem::swap(&mut px, &mut qx);
-                std::mem::swap(&mut py, &mut qy);
+                run.run("seen", &p, groups, &binds);
+                let binds = [
+                    Sampler,
+                    I(2, &t),
+                    I(5, &way),
+                    I(21, &ways),
+                    V(17, &pressed),
+                    V(18, &parts),
+                    V(20, &firm),
+                ];
+                run.run("press", &p, groups, &binds);
+                run.run("far", &p, [1, 1], &sums);
+                let binds = [
+                    I(2, &way),
+                    V(14, &x),
+                    V(15, &rest),
+                    V(16, &heavy),
+                    V(17, &pressed),
+                    V(18, &parts),
+                    V(19, &state),
+                ];
+                run.run("stride", &p, groups, &binds);
+                run.run("bend", &p, [1, 1], &sums);
+                let binds = [
+                    I(2, &way),
+                    I(8, &next),
+                    V(15, &rest),
+                    V(16, &heavy),
+                    V(19, &state),
+                ];
+                run.run("direct", &p, groups, &binds);
+                std::mem::swap(&mut way, &mut next);
             }
-            let t1 = (1.0 + (1.0 + 4.0 * t0 * t0).sqrt()) / 2.0;
-            let p = Params {
-                gain: ((t0 - 1.0) / t1).min(0.9) as f32,
-                ..p
-            };
-            t0 = t1;
             let binds = [
-                I(2, &y),
-                I(3, &px),
-                I(4, &py),
-                I(5, &x),
-                I(8, &x2),
-                I(9, &z),
+                I(3, &frame),
+                I(8, &scene),
+                I(9, &unsure),
+                V(14, &x),
+                V(16, &heavy),
+                V(19, &state),
             ];
-            run.run("advance", &p, groups, &binds);
-            std::mem::swap(&mut x, &mut x2);
+            run.run("close", &p, groups, &binds);
+            if round + 1 == ROUNDS {
+                break;
+            }
+            let binds = [
+                Sampler,
+                I(2, &scene),
+                I(3, &frame),
+                I(4, map),
+                I(21, &ways),
+                V(16, &heavy),
+                V(18, &parts),
+                V(19, &state),
+            ];
+            run.run("error", &p, groups, &binds);
+            run.run("noise", &p, [1, 1], &sums);
+            let near = Params { r: 6, ..p };
+            run.run("blur_x", &near, groups, &[I(2, &unsure), I(8, &soft)]);
+            let binds = [
+                I(2, &soft),
+                I(3, &frame),
+                V(14, &x),
+                V(19, &state),
+                V(20, &firm),
+            ];
+            run.run("doubt", &near, groups, &binds);
         }
         run.submit();
         let p = Params {
@@ -826,17 +897,23 @@ impl Repair {
         };
         let (out, low, high) = (new(), new(), new());
         let mut run = gpu.batch();
-        run.run("range_x", &p, groups, &[I(2, &frame), I(8, &px), I(9, &py)]);
-        let binds = [I(2, &px), I(3, &py), I(8, &low), I(9, &high)];
+        run.run(
+            "range_x",
+            &p,
+            groups,
+            &[I(2, &frame), I(8, &t), I(9, &soft)],
+        );
+        let binds = [I(2, &t), I(3, &soft), I(8, &low), I(9, &high)];
         run.run("range_y", &p, groups, &binds);
         let binds = [
-            Bind::Sampler,
-            I(2, &x),
+            Sampler,
+            I(2, &scene),
             I(3, &frame),
             I(4, map),
-            I(6, &known.real),
+            I(6, real),
             I(7, &known.wanted),
             I(8, &out),
+            I(21, &ways),
             I(12, &low),
             I(13, &high),
         ];
@@ -971,6 +1048,118 @@ mod tests {
                     assert!((*v as f32 - want).abs() <= 1.5, "{name} {v} {want}");
                 }
             }
+        }
+    }
+
+    /// Without this the search for the mean picture does not end.
+    #[test]
+    fn spreading_back_is_the_reverse_of_the_exposure() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let (w, h, n) = (256, 160, 9);
+        let (gw, gh) = (w / 32 + 1, h / 32 + 1);
+        let (cw, ch) = (w / 8 + 1, h / 8 + 1);
+        // A camera that turns and swings while the rows are read, and a thing
+        // that moves on its own in the middle.
+        let path: Vec<f32> = (0..NODES * gw * gh)
+            .flat_map(|i| {
+                let (x, y) = ((i % gw) as f32 * 32.0, (i / gw % gh) as f32 * 32.0);
+                let t = (i / (gw * gh)) as f32 / (NODES - 1) as f32 - 0.5;
+                let s = t + 0.3 * (y / h as f32 - 0.5);
+                [
+                    20.0 * s + 0.06 * t * (y - 80.0) + 3.0 * (6.0 * s).sin(),
+                    -12.0 * s - 0.06 * t * (x - 128.0),
+                    0.0,
+                    0.0,
+                ]
+            })
+            .collect();
+        let map: Vec<f32> = (0..cw * ch)
+            .flat_map(|i| {
+                let (x, y) = ((i % cw) as f32 * 8.0 - 128.0, (i / cw) as f32 * 8.0 - 80.0);
+                let own = 10.0 * (-(x * x + y * y) / 800.0).exp();
+                [own, 0.5 * own, 1.0, 1.0]
+            })
+            .collect();
+        let mut seed = 1u32;
+        let mut random = |k: usize| -> Vec<f32> {
+            (0..k)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+                })
+                .collect()
+        };
+        use Bind::{Image as I, Sampler, Values as V};
+        let p = Params {
+            size: [w as f32, h as f32],
+            nodes: [gw as f32, gh as f32],
+            coarse: [cw as f32, ch as f32],
+            cell: 8.0,
+            e: 0.8,
+            n: n as i32,
+            ..Default::default()
+        };
+        let real = gpu.upload([gw, gh, NODES], 4, &path);
+        let map = gpu.upload([cw, ch, 0], 4, &map);
+        let frame = gpu.upload([w, h, 0], 4, &vec![1.0; 4 * w * h]);
+        let ways = gpu.image(cw, ch * n);
+        let [state, firm, parts] = [8, w * h, 4 * w * h].map(|k| gpu.values(k));
+        gpu.fill(&state, &[1f32; 8].map(f32::to_le_bytes).concat());
+        for flat in [true, false] {
+            let mut one = || match flat {
+                true => vec![1.0; 4 * w * h],
+                false => random(4 * w * h),
+            };
+            let (x, y) = (one(), one());
+            let [a, b] = [&x, &y].map(|v| gpu.upload([w, h, 0], 4, v));
+            let (seen, whole) = (gpu.image(w, h), gpu.image(w, h));
+            let (there, trusted) = (gpu.values(2 * w * h), gpu.values(2 * w * h));
+            let back = gpu.values(4 * w * h);
+            let mut run = gpu.batch();
+            let binds = [Sampler, I(4, &map), I(6, &real), I(8, &ways)];
+            run.run("trace", &p, groups(cw, ch * n), &binds);
+            let see = |run: &mut Batch, a: &Image, out: &Image| {
+                let binds = [
+                    Sampler,
+                    I(2, a),
+                    I(3, &frame),
+                    I(4, &map),
+                    I(8, out),
+                    V(19, &state),
+                    I(21, &ways),
+                ];
+                run.run("seen", &p, groups(w, h), &binds);
+            };
+            see(&mut run, &a, &seen);
+            // Where the frame says something: the exposure of ones.
+            let ones = gpu.upload([w, h, 0], 4, &vec![1.0; 4 * w * h]);
+            see(&mut run, &ones, &whole);
+            for (image, out) in [(&seen, &there), (&whole, &trusted)] {
+                run.run("dump", &p, groups(w, h), &[I(2, image), V(10, out)]);
+            }
+            let trusted = run.read(&trusted).unwrap();
+            let y: Vec<f32> = (0..4 * w * h).map(|i| y[i] * trusted[i / 4 * 2]).collect();
+            let light = gpu.upload([w, h, 0], 4, &y);
+            let there = gpu.batch().read(&there).unwrap();
+            let mut run = gpu.batch();
+            let binds = [
+                Sampler,
+                I(2, &light),
+                I(5, &b),
+                V(17, &back),
+                V(18, &parts),
+                V(20, &firm),
+                I(21, &ways),
+            ];
+            run.run("press", &p, groups(w, h), &binds);
+            let back = run.read(&back).unwrap();
+            let sum = |f: &dyn Fn(usize) -> f32| (0..w * h).map(|i| f(i) as f64).sum::<f64>();
+            let forth = sum(&|i| there[2 * i] * y[4 * i]);
+            let size = sum(&|i| (there[2 * i] * y[4 * i]).abs());
+            let back = sum(&|i| back[4 * i] * x[4 * i]);
+            assert!((forth - back).abs() < 1e-3 * size, "{forth} {back}");
         }
     }
 }

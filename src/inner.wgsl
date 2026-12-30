@@ -67,9 +67,22 @@ fn conj(a: vec2f) -> vec2f {
     return vec2f(a.x, -a.y);
 }
 
+// The cosine and sine of some processors are too coarse for sums of thousands
+// of waves, so these are series, each good to the last digits within an eighth
+// of a turn.
 fn turn(cycles: f32) -> vec2f {
-    let t = TAU * fract(cycles);
-    return vec2f(cos(t), sin(t));
+    let quarters = 4.0 * (cycles - round(cycles));
+    let k = round(quarters);
+    let t = (quarters - k) * (TAU / 4.0);
+    let q = t * t;
+    let c = 1.0 + q * (-1.0 / 2.0 + q * (1.0 / 24.0 + q * (-1.0 / 720.0 + q / 40320.0)));
+    let s = t * (1.0 + q * (-1.0 / 6.0 + q * (1.0 / 120.0 + q * (-1.0 / 5040.0 + q / 362880.0))));
+    switch (i32(k) & 3) {
+        case 0: { return vec2f(c, s); }
+        case 1: { return vec2f(-s, c); }
+        case 2: { return vec2f(-c, -s); }
+        default: { return vec2f(s, -c); }
+    }
 }
 
 // Adds up the values of all invocations into `sum`.
