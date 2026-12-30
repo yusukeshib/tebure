@@ -84,6 +84,8 @@ as a sheet of frames (`.png`) or a video (`.mp4`).
   tried yet.
 - Interlaced video, non-square pixels, RGB and alpha are refused.
 
+How the repair works: [docs/motion-blur.md](docs/motion-blur.md).
+
 ## Release
 
 Set `version` in `Cargo.toml` and merge to `main`. The release workflow builds
