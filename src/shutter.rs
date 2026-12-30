@@ -64,11 +64,14 @@ pub fn evidence(
     scale: f64,
     judge: &Judge,
 ) -> Result<Option<Vec<Block>>, String> {
+    // Small pictures have few blocks. With their window, blocks that overlap by a
+    // half are still almost independent.
+    let step = if w.min(h) < 400 { N / 2 } else { N };
     let places: Vec<(usize, usize)> = (8..(h + 1).saturating_sub(N + 8))
-        .step_by(N)
+        .step_by(step)
         .flat_map(|y| {
             (8..(w + 1).saturating_sub(N + 8))
-                .step_by(N)
+                .step_by(step)
                 .map(move |x| (x, y))
         })
         .collect();
@@ -131,10 +134,10 @@ pub fn evidence(
 fn weight(sums: &[Costs], at: &[usize]) -> f64 {
     let (mut curvature, mut scatter) = (0.0, 0.0);
     for (c, k) in sums.iter().zip(at) {
-        if (1..EXPOSURES - 1).contains(k) {
-            curvature += c[k + 1] + c[k - 1] - 2.0 * c[*k];
-            scatter += ((c[k + 1] - c[k - 1]) / 2.0).powi(2);
-        }
+        // The shortest and the longest one have a neighbour on one side only.
+        let k = (*k).clamp(1, EXPOSURES - 2);
+        curvature += c[k + 1] + c[k - 1] - 2.0 * c[k];
+        scatter += ((c[k + 1] - c[k - 1]) / 2.0).powi(2);
     }
     if scatter > 0.0 {
         (curvature / scatter).clamp(0.0, 1.0)
@@ -240,6 +243,10 @@ mod tests {
         assert!(s[..19].iter().all(|x| (x - exposure(10)).abs() < 1e-9));
         assert!(s[21..].iter().all(|x| (x - exposure(4)).abs() < 1e-9));
         assert!((sequence(&[None, None])[0] - USUAL).abs() < 1e-9);
+        // The longest one tried counts like any other.
+        let e: Vec<_> = (0..40).map(|i| near(EXPOSURES - 1, i)).collect();
+        let longest = exposure(EXPOSURES - 1);
+        assert!(sequence(&e).iter().all(|x| (x - longest).abs() < 1e-9));
     }
 
     #[test]
