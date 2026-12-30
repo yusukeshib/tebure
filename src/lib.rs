@@ -3,6 +3,7 @@ pub mod blur;
 pub mod draw;
 mod follow;
 pub mod gpu;
+pub mod inner;
 pub mod lens;
 pub mod motion;
 pub mod shutter;
