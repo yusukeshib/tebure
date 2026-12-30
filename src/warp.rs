@@ -806,6 +806,7 @@ pub const NODES: usize = 9;
 
 /// How the picture moves while a frame is exposed: displacements in analysis px
 /// at the source positions of a grid of [`CELL`] px.
+#[derive(Clone)]
 pub struct Paths {
     pub grid: (usize, usize),
     /// Where the scene seen at a position at each time is at the frame's middle.

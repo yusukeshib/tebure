@@ -13,6 +13,7 @@ struct Params {
     sigma: f32,      // of a Gaussian; 0 for a third of the radius
     coarse: vec2f,   // size of the coarse map
     cell: f32,       // px between its nodes
+    tone: array<vec4f, 49>,  // see tone.wgsl
 }
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -114,7 +115,7 @@ fn pair(@builtin(global_invocation_id) id: vec3u) {
         let nb = textureSampleLevel(d, s, (m / CELL + 0.5) / u.nodes, 0.0).xy;
         y += look(b, m + nb).x;
     }
-    let v = pow(max(vec2f(x, y) / f32(u.n), vec2f(0.0)), vec2f(1.0 / 2.2)) * 255.0;
+    let v = 255.0 * vec2f(stored_of(x / f32(u.n)), stored_of(y / f32(u.n)));
     textureStore(o, q, vec4f(v, 0.0, 0.0));
 }
 
@@ -264,7 +265,7 @@ fn weigh(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if (any(q >= dims())) { return; }
     let m = max(dot(gauss(a, q, vec2i(0, 1)).rgb, vec3f(1.0 / 3.0)), 1e-3);
-    textureStore(o, q, vec4f(load(b, q).rgb, 2.2 * pow(m, 1.0 - 1.0 / 2.2)));
+    textureStore(o, q, vec4f(load(b, q).rgb, steep(m)));
 }
 
 // The light of the picture on the way to a pixel; w is 1 if the whole way is
@@ -287,7 +288,7 @@ fn exposed(p: texture_2d<f32>, at: vec2f) -> vec4f {
 // scene was at least that bright. The error of the frame came after the
 // clipping, so it may be stored a little darker.
 fn clipped(v: vec3f) -> vec3<bool> {
-    return v > vec3f(u.top * (1.0 - 2.2 * CLIP / 255.0));
+    return v > vec3f(u.top * light_of(1.0 - (CLIP + 0.5) / 255.0));
 }
 
 // The scene is the mean of all pictures that explain the frame. Its light is
@@ -685,10 +686,6 @@ fn range_y(@builtin(global_invocation_id) id: vec3u) {
 @group(0) @binding(12) var low: texture_2d<f32>;
 @group(0) @binding(13) var high: texture_2d<f32>;
 
-fn tone(v: vec3f) -> vec3f {
-    return pow(max(v, vec3f(0.0)), vec3f(1.0 / 2.2));
-}
-
 // Change of the frame `b`: the estimate `a` exposed by the camera of the output
 // instead of the real one.
 @compute @workgroup_size(8, 8)
@@ -709,8 +706,8 @@ fn change(@builtin(global_invocation_id) id: vec3u) {
         let f = textureLoad(b, q, 0).rgb;
         let seen = exposed(a, p).rgb;
         // The error of the frame is one of stored values and moves along as such.
-        let stored = tone(v / f32(u.n)) + tone(f) - tone(select(seen, min(seen, f), clipped(f)));
-        v = g.w * (pow(max(stored, vec3f(0.0)), vec3f(2.2)) - f);
+        let stored = stores(v / f32(u.n)) + stores(f) - stores(select(seen, min(seen, f), clipped(f)));
+        v = g.w * (lights(stored) - f);
         v = clamp(f + v, textureLoad(low, q, 0).rgb, textureLoad(high, q, 0).rgb) - f;
     }
     textureStore(o, q, vec4f(v, 0.0));

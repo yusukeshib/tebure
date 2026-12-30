@@ -11,6 +11,7 @@ use crate::follow::Follower;
 use crate::gpu::{Batch, Bind, Gpu, Image, Params, Stage, Started, Values};
 use crate::inner::Judge;
 use crate::shutter;
+use crate::tone::{Picture, Tone};
 use crate::video::{Format, Info};
 use crate::warp::{NODES, Paths, Warp};
 use std::collections::HashMap;
@@ -131,8 +132,8 @@ impl Curve {
 /// Meaning of the stored numbers of a video.
 #[derive(Clone)]
 pub struct Colour {
-    format: Format,
-    size: (usize, usize),
+    pub format: Format,
+    pub size: (usize, usize),
     /// Shares of red and blue in the luma.
     kr: f32,
     kb: f32,
@@ -141,6 +142,8 @@ pub struct Colour {
     luma: f32,
     chroma: f32,
     curve: Curve,
+    /// What the camera made of the light on top of that.
+    tone: Arc<Tone>,
 }
 
 impl Colour {
@@ -172,6 +175,56 @@ impl Colour {
                 Some("arib-std-b67") => Curve::Hlg,
                 _ => Curve::Gamma,
             },
+            tone: Arc::default(),
+        }
+    }
+
+    /// Whether the curve of the camera is unknown; HDR defines it.
+    pub fn free(&self) -> bool {
+        self.curve == Curve::Gamma
+    }
+
+    pub fn with_tone(self, tone: Tone) -> Self {
+        Colour {
+            tone: Arc::new(tone),
+            ..self
+        }
+    }
+
+    /// Green, and red without green, of a frame of 8 bit.
+    pub fn picture(&self, frame: &[u8]) -> Picture {
+        let (w, h) = self.size;
+        let p = self.format.planes(w, h);
+        let (y, c) = frame.split_at(w * h);
+        let (blue, red) = c.split_at(p[1].0 * p[1].1);
+        let place = |v: usize, n: usize, to: usize| {
+            let x = ((v as f32 + 0.5) * to as f32 / n as f32 - 0.5).clamp(0.0, to as f32 - 1.0);
+            (x as usize, (x as usize + 1).min(to - 1), x.fract())
+        };
+        let across: Vec<_> = (0..w).map(|x| place(x, w, p[1].0)).collect();
+        let mut all = vec![[0.0; 2]; w * h];
+        rows(&mut all, w, |j, line| {
+            let (t, b, v) = place(j, h, p[1].1);
+            let at = |c: &[u8], (l, r, u): (usize, usize, f32)| {
+                let row = |y: usize| {
+                    let row = &c[y * p[1].0..];
+                    row[l] as f32 * (1.0 - u) + row[r] as f32 * u
+                };
+                (row(t) * (1.0 - v) + row(b) * v - self.zero()) / self.chroma
+            };
+            for (x, o) in line.iter_mut().enumerate() {
+                let l = (y[j * w + x] as f32 - self.low) / self.luma;
+                let r = l + 2.0 * (1.0 - self.kr) * at(red, across[x]);
+                let b = l + 2.0 * (1.0 - self.kb) * at(blue, across[x]);
+                let g = (l - self.kr * r - self.kb * b) / (1.0 - self.kr - self.kb);
+                let [r, g] = [r, g].map(|v| v.clamp(0.0, 1.0));
+                *o = [g, r - g];
+            }
+        });
+        Picture {
+            size: self.size,
+            green: all.iter().map(|v| v[0]).collect(),
+            colour: all.iter().map(|v| v[1]).collect(),
         }
     }
 
@@ -214,7 +267,10 @@ impl Colour {
             whole(GROUP * ROW),
             real(Paths::CELL as f32),
         ]
-        .concat()
+        .into_iter()
+        .flatten()
+        .chain(self.tone.bytes())
+        .collect()
     }
 
     /// Words of a frame.
@@ -415,6 +471,7 @@ impl Repair {
             size: [self.size.0 as f32, self.size.1 as f32],
             nodes: [k.paths.grid.0 as f32, k.paths.grid.1 as f32],
             top: self.colour.curve.top(),
+            tone: self.colour.tone.clone(),
             ..Default::default()
         }
     }
@@ -465,7 +522,8 @@ impl Repair {
         let binds = [Bind::Image(2, &laid), Bind::Values(10, &out)];
         run.run("dump", &Params::default(), groups(hw, hh), &binds);
         let v = run.read(&out)?;
-        let light = |v: f32| (v / 255.0).max(0.0).powf(2.2);
+        let tone = &*self.colour.tone;
+        let light = |v: f32| tone.light(v / 255.0);
         let mut pair = vec![[0.0; 2]; hw * hh];
         rows(&mut pair, hw, |y, line| {
             for (o, v) in line.iter_mut().zip(v[2 * y * hw..].as_chunks().0) {
@@ -627,7 +685,7 @@ impl Repair {
             let r = |r: i32| Params {
                 r,
                 gain: *sign,
-                ..grid_params
+                ..grid_params.clone()
             };
             run.run("blur_x", &r(24), n, &[I(2, pair), I(8, &t)]);
             run.run("busy", &r(24), n, &[I(2, &t), I(3, pair), I(8, &soft)]);
@@ -772,7 +830,7 @@ impl Repair {
         let start = [error, error, error, error, 0.0, 0.0, 0.0, 0.0];
         gpu.fill(&state, &start.map(f32::to_le_bytes).concat());
         let mut run = gpu.batch();
-        let near = Params { r: 12, ..p };
+        let near = Params { r: 12, ..p.clone() };
         run.run("blur_x", &near, groups, &[I(2, source), I(8, &t)]);
         let binds = [I(2, &t), I(3, source), I(8, &frame)];
         run.run("weigh", &near, groups, &binds);
@@ -873,7 +931,7 @@ impl Repair {
             ];
             run.run("error", &p, groups, &binds);
             run.run("noise", &p, [1, 1], &sums);
-            let near = Params { r: 6, ..p };
+            let near = Params { r: 6, ..p.clone() };
             run.run("blur_x", &near, groups, &[I(2, &unsure), I(8, &soft)]);
             let binds = [
                 I(2, &soft),
@@ -1164,7 +1222,10 @@ mod tests {
             // The same with channels that say nothing, others in every pixel:
             // clipped ones under a brighter scene. The rest is explained, so
             // that a step leaves only its own exposure, weighed.
-            let p = Params { top: 1.0, ..p };
+            let p = Params {
+                top: 1.0,
+                ..p.clone()
+            };
             gpu.fill(&state, &uneven.map(f32::to_le_bytes).concat());
             let clipped: Vec<bool> = random(4 * w * h).iter().map(|v| *v > 0.0).collect();
             let pick = |yes: f32, no: f32| -> Vec<f32> {

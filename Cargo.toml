@@ -1,6 +1,6 @@
 [package]
 name = "tebure"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Video stabilization without a camera profile, as a command line tool for AI agents"
 license = "MIT OR Apache-2.0"
