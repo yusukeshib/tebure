@@ -119,11 +119,17 @@ impl Fourier {
     }
 
     /// Spectrum of the light of a block around its mean, or nothing where it is
-    /// dark or not known.
+    /// dark, not known or the same everywhere, as in blown-out white: that shows
+    /// no blur.
     pub fn block(&self, light: impl Fn(usize, usize) -> f32) -> Option<Vec<C>> {
         let mut v: Vec<f32> = (0..N * N).map(|k| light(k % N, k / N)).collect();
         let mean = v.iter().sum::<f32>() / v.len() as f32;
         if mean.is_nan() || mean < 0.002 {
+            return None;
+        }
+        // The window is zero in the first row and column.
+        let middle = v[N + 1];
+        if (0..v.len()).all(|k| k % N == 0 || k < N || v[k] == middle) {
             return None;
         }
         for (k, v) in v.iter_mut().enumerate() {
@@ -444,6 +450,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn light_without_variation_has_no_spectrum() {
+        let fourier = Fourier::new();
+        let one =
+            |at: (usize, usize)| fourier.block(move |x, y| if (x, y) == at { 0.5 } else { 1.0 });
+        assert!(fourier.block(|_, _| 1.0).is_none());
+        assert!(fourier.block(|_, _| 0.7).is_none());
+        // What the window hides does not count.
+        assert!(one((0, 5)).is_none() && one((5, 0)).is_none());
+        assert!(one((1, 1)).is_some() && one((N - 1, 5)).is_some());
     }
 
     #[test]
