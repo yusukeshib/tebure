@@ -3,9 +3,10 @@
 //! Unknowns: lens, sensor readout time, camera pose per frame, and a direction
 //! with inverse depth per track. Points are eliminated (Schur complement); the
 //! remaining pose system is banded because a track spans few frames.
+use crate::knots::{PARTS, Pull, pull};
 use crate::lens::Lens;
 use crate::so3::{M3, V3, exp, jr, jr_inv, log, skew, turn};
-use nalgebra::{Matrix3x2, SMatrix, Vector2};
+use nalgebra::{Matrix2x3, Matrix3x2, SMatrix, Vector2};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -70,6 +71,8 @@ pub struct Solution {
     pub readout: f64,
     pub r: Vec<M3>,
     pub c: Vec<V3>,
+    /// What the kept tracks say about a further rotation of each frame.
+    pub pulls: Vec<[Pull; PARTS]>,
     /// One standard deviation of (ln f, k1, k2, readout).
     pub sigma: [f64; GLOBALS],
     /// Median reprojection error of the kept tracks, px.
@@ -164,6 +167,27 @@ pub fn pose(seg: &[Segment], r: &[M3], c: &[V3], u: f64) -> (M3, V3) {
 impl State {
     fn segments(&self) -> Vec<Segment> {
         segments(&self.r)
+    }
+
+    /// Reprojection error and its derivative by a further rotation.
+    fn sight(
+        &self,
+        seg: &[Segment],
+        j: usize,
+        o: &Obs,
+        height: f64,
+    ) -> Option<(Vector2<f64>, Matrix2x3<f64>)> {
+        let u = o.frame as f64 + self.readout * (o.p.y / height - 0.5);
+        let u = u.clamp(0.0, (self.r.len() - 1) as f64);
+        let (r, c) = pose(seg, &self.r, &self.c, u);
+        let pt = &self.pts[j];
+        let ray = r.tr_mul(&(pt.dir - (c - pt.anchor) * pt.lr.exp()));
+        // Too far aside to be in the picture: a wrong point.
+        if ray.z < 0.1 * ray.norm() {
+            return None;
+        }
+        let pr = self.lens.project(&ray);
+        Some((pr.p - o.p, pr.d_ray * skew(&ray)))
     }
 
     /// Reprojection error alone.
@@ -1420,12 +1444,24 @@ pub fn solve(
             sd: depth_sd(j, e[j]),
         })
         .collect();
+    let mut pulls = vec![[[0.0; 9]; PARTS]; frames];
+    for (j, o) in pb
+        .active()
+        .iter()
+        .flat_map(|&j| tracks[j].iter().map(move |o| (j, o)))
+    {
+        if let Some((e, d)) = s.sight(&seg, j, o, height) {
+            let part = (o.p.y / height * PARTS as f64).clamp(0.0, PARTS as f64 - 1.0);
+            pull(&mut pulls[o.frame][part as usize], e, &d, pb.scale);
+        }
+    }
     Some(Solution {
         points,
         lens: s.lens,
         readout: s.readout,
         r: s.r,
         c: s.c,
+        pulls,
         sigma,
         median_px,
         kept,

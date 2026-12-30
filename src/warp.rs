@@ -1,4 +1,5 @@
 //! Virtual camera path and the output-to-source mapping.
+use crate::knots::{PARTS, Pull};
 use crate::lens::Lens;
 use crate::so3::{M3, V3, exp, log};
 use crate::solve::{Obs, ScenePoint, Segment, pose, segments, turns};
@@ -26,6 +27,9 @@ pub struct Motion {
     /// Camera orientation alone, and its share per frame: it takes over where
     /// the full estimate fails.
     pub turns: Option<Turns>,
+    /// What the points followed say about a further rotation of each frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<[Pull; PARTS]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -814,6 +818,11 @@ pub struct Paths {
 
 impl Paths {
     pub const CELL: f64 = CELL;
+
+    /// Place `j` of the grid, px.
+    pub fn place(&self, j: usize) -> P2 {
+        P2::new((j % self.grid.0) as f64, (j / self.grid.0) as f64) * CELL
+    }
 
     /// Real movement during the frame at a place between the grid's.
     pub fn during(&self, p: P2) -> [P2; NODES] {

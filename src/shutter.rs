@@ -4,7 +4,7 @@
 //! was open is not. It is the one that makes two frames most likely as pictures
 //! of one scene, see [`crate::inner`].
 use crate::blur::rows;
-use crate::inner::{Band, Fourier, N};
+use crate::inner::{Band, Fourier, N, Pair};
 use crate::warp::{NODES, Paths};
 use nalgebra::{Matrix2, Vector2};
 
@@ -21,24 +21,40 @@ const USUAL: f64 = 0.5;
 /// once in 1000 frames, to any of the 16 others.
 const JUMP: f64 = 9.68;
 /// Times at which the path during an exposure is taken.
-const TIMES: usize = 20;
+pub const TIMES: usize = 20;
 
 /// Negative log-likelihood of each exposure for one block of a pair of frames.
 pub type Costs = [f64; EXPOSURES];
 
+/// One of the [`TIMES`] of an exposure, in frames from the middle of the frame.
+pub fn moment(k: usize, e: f64) -> f64 {
+    ((k as f64 + 0.5) / TIMES as f64 - 0.5) * e
+}
+
+/// A part of the scene as two neighbouring frames show it.
+pub struct Block {
+    pub pair: Pair,
+    /// Its middle in both frames, px of the movement.
+    pub at: [P2; 2],
+    /// Movement during both frames, px of the picture where the first one has it.
+    pub nodes: [[P2; NODES]; 2],
+    /// Turns a movement in a frame, px, into one of `nodes`.
+    pub turn: [Matrix2<f64>; 2],
+    pub costs: Costs,
+}
+
 /// Places during an exposure on a path given at the nodes of a frame.
-fn during(path: &[P2; NODES], e: f64) -> Vec<Vector2<f32>> {
+pub fn during(path: &[P2; NODES], e: f64) -> Vec<Vector2<f32>> {
     (0..TIMES)
         .map(|k| {
-            let t = ((k as f64 + 0.5) / TIMES as f64 - 0.5) * e;
-            let z = (t + 0.5) * (NODES - 1) as f64;
+            let z = (moment(k, e) + 0.5) * (NODES - 1) as f64;
             let k = (z as usize).min(NODES - 2);
             (path[k] + (path[k + 1] - path[k]) * (z - k as f64)).cast()
         })
         .collect()
 }
 
-/// Costs of the exposures for the blocks of two neighbouring frames. `pair`
+/// Blocks of two neighbouring frames with the costs of the exposures. `pair`
 /// holds their light, of the size `w` x `h`, the second frame laid on the first;
 /// a px is `scale` px of `paths`.
 pub fn evidence(
@@ -46,7 +62,7 @@ pub fn evidence(
     (w, h): (usize, usize),
     paths: [&Paths; 2],
     scale: f64,
-) -> Option<Vec<Costs>> {
+) -> Option<Vec<Block>> {
     let places: Vec<(usize, usize)> = (8..(h + 1).saturating_sub(N + 8))
         .step_by(N)
         .flat_map(|y| {
@@ -59,14 +75,14 @@ pub fn evidence(
         return None;
     }
     let (fourier, band) = (Fourier::new(), Band::new());
-    let mut found: Vec<Option<Costs>> = vec![None; places.len()];
+    let mut found: Vec<Option<Block>> = places.iter().map(|_| None).collect();
     rows(&mut found, 1, |k, out| {
         let (x, y) = places[k];
         let of = |c: usize| fourier.block(|i, j| pair[(y + j) * w + x + i][c]);
         let (Some(a), Some(b)) = (of(0), of(1)) else {
             return;
         };
-        let seen = crate::inner::Pair {
+        let seen = Pair {
             a: band.of(&a),
             b: band.of(&b),
         };
@@ -79,13 +95,20 @@ pub fn evidence(
         let back = turn.try_inverse().unwrap_or_else(Matrix2::identity);
         let q = paths[1].during(there(middle)).map(|d| back * d);
         let [p, q] = [p, q].map(|p| p.map(|d| d / scale));
-        out[0] = Some(std::array::from_fn(|k| {
+        let costs = std::array::from_fn(|k| {
             let e = exposure(k);
             band.least(&fourier, &seen, [&during(&p, e), &during(&q, e)])
                 .0
-        }));
+        });
+        out[0] = Some(Block {
+            pair: seen,
+            at: [middle, there(middle)],
+            nodes: [p, q],
+            turn: [Matrix2::identity(), back].map(|m| m / scale),
+            costs,
+        });
     });
-    let found: Vec<Costs> = found.into_iter().flatten().collect();
+    let found: Vec<Block> = found.into_iter().flatten().collect();
     (!found.is_empty()).then_some(found)
 }
 
@@ -229,7 +252,7 @@ mod tests {
                 .collect();
             let v = evidence(&pair, (w, h), [&paths[0], &paths[1]], 2.0).unwrap();
             let v: Vec<f64> = (0..EXPOSURES)
-                .map(|k| v.iter().map(|c| c[k]).sum())
+                .map(|k| v.iter().map(|b| b.costs[k]).sum())
                 .collect();
             let best = (0..EXPOSURES)
                 .min_by(|a, b| v[*a].total_cmp(&v[*b]))

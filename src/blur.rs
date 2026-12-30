@@ -447,7 +447,7 @@ impl Repair {
         &mut self,
         at: usize,
         frames: [&Frame; 2],
-    ) -> Result<Option<Vec<shutter::Costs>>, String> {
+    ) -> Result<Option<Vec<shutter::Block>>, String> {
         self.know(at - 1, frames[0])?;
         self.know(at, frames[1])?;
         let (hw, hh) = self.half();
