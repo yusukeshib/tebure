@@ -364,8 +364,9 @@ fn ratio(x: f32, y: f32) -> f32 {
 }
 
 // Weight of the differences at a pixel: the mean of the inverse sizes they may
-// have, when their squares add up to `v`, `unsure` of them (in squared levels)
-// for the uncertainty of the scene. `k` is the slope of light.
+// have. `v` is the sum of their squares, in light; `unsure` is added to it once
+// it is in squared levels and divided by `SHAPE`. `k` is the light that makes one
+// step for the eye there.
 fn firmness(v: vec3f, unsure: f32, k: f32) -> f32 {
     let s = LEVELS / (k * k) * dot(v / SHAPE, vec3f(1.0)) + unsure;
     var l: array<f32, 5>;
@@ -384,7 +385,8 @@ fn firmness(v: vec3f, unsure: f32, k: f32) -> f32 {
     return state.scale * LEVELS * w / (all * k * k);
 }
 
-// Starts at the frame `b`, with the weights that belong to it as a scene.
+// Starts at the frame `b`, with the weights to expect from it: `firmness` for
+// the mean squares of the differences that the scene may have, given the frame.
 @compute @workgroup_size(8, 8)
 fn open(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
@@ -396,7 +398,10 @@ fn open(@builtin(global_invocation_id) id: vec3u) {
     if (q.x + 1 < n.x) { let g = textureLoad(b, q + vec2i(1, 0), 0).rgb * TURN - x; v += g * g; }
     if (q.y + 1 < n.y) { let g = textureLoad(b, q + vec2i(0, 1), 0).rgb * TURN - x; v += g * g; }
     scene[pixel(q)] = vec4f(x, 0.0);
-    // The blur leaves the mean of the differences along the way.
+    // The blur leaves the mean of the differences along the way, one for each px;
+    // the light samples are 1 / 0.6 px apart (`solve` in blur.rs). So those of the
+    // frame have the size of the scene's over `many`, plus twice the error of the
+    // frame.
     let many = f32(u.n) / 0.6;
     let s = LEVELS / (f.w * f.w) * v;
     var l: array<f32, 5>;

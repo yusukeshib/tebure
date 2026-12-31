@@ -28,7 +28,8 @@ const STEP: usize = 4;
 /// larger ones would only find the scenery.
 const LEVELS: usize = 4;
 /// Estimates of the scene, each with the weights and the error from the one
-/// before, and steps towards each.
+/// before (the first: the weights from the frame, and `ERROR`), and steps
+/// towards each.
 const ROUNDS: usize = 4;
 const STEPS: usize = 15;
 /// Error of a frame at the start, in 8-bit levels. `CLIP` in blur.wgsl is three
@@ -872,7 +873,7 @@ impl Repair {
                     V(20, &firm),
                 ];
                 run.run("begin", &p, groups, &binds);
-                // New weights change the equations little: the direction goes on.
+                // The search goes on with new weights instead of starting again.
                 let kernel = if round + step == 0 { "first" } else { "bend" };
                 run.run(kernel, &p, [1, 1], &sums);
                 let binds = [
