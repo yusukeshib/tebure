@@ -363,16 +363,65 @@ fn ratio(x: f32, y: f32) -> f32 {
     return select(0.0, x / y, y > 0.0);
 }
 
-// Starts at the frame `b`, with equal weights everywhere.
+// Weight of the differences at a pixel: the mean of the inverse sizes they may
+// have. `v` is the sum of their squares, in light; `unsure` is added to it once
+// it is in squared levels and divided by `SHAPE`. `k` is the light that makes one
+// step for the eye there.
+fn firmness(v: vec3f, unsure: f32, k: f32) -> f32 {
+    let s = LEVELS / (k * k) * dot(v / SHAPE, vec3f(1.0)) + unsure;
+    var l: array<f32, 5>;
+    var most = -1e30;
+    for (var i = 0; i < 5; i++) {
+        l[i] = log(SHARES[i]) - 3.0 * log(SIZES[i]) - 0.5 * s / SIZES[i];
+        most = max(most, l[i]);
+    }
+    var all = 0.0;
+    var w = 0.0;
+    for (var i = 0; i < 5; i++) {
+        let z = exp(l[i] - most);
+        all += z;
+        w += z / SIZES[i];
+    }
+    return state.scale * LEVELS * w / (all * k * k);
+}
+
+// Starts at the frame `b`, with the weights to expect from it: `firmness` for
+// the mean squares of the differences that the scene may have, given the frame.
 @compute @workgroup_size(8, 8)
 fn open(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
-    if (any(q >= vec2i(u.size))) { return; }
+    let n = vec2i(u.size);
+    if (any(q >= n)) { return; }
     let f = textureLoad(b, q, 0);
+    let x = f.rgb * TURN;
+    var v = vec3f(0.0);
+    if (q.x + 1 < n.x) { let g = textureLoad(b, q + vec2i(1, 0), 0).rgb * TURN - x; v += g * g; }
+    if (q.y + 1 < n.y) { let g = textureLoad(b, q + vec2i(0, 1), 0).rgb * TURN - x; v += g * g; }
+    scene[pixel(q)] = vec4f(x, 0.0);
+    // The blur leaves the mean of the differences along the way, one for each px;
+    // the light samples are 1 / 0.6 px apart (`solve` in blur.rs). So those of the
+    // frame have the size of the scene's over `many`, plus twice the error of the
+    // frame.
+    let many = f32(u.n) / 0.6;
+    let s = LEVELS / (f.w * f.w) * v;
+    var l: array<f32, 5>;
+    var most = -1e30;
+    for (var i = 0; i < 5; i++) {
+        let size = SHAPE * SIZES[i] / many + 2.0 * LEVELS * state.error;
+        l[i] = log(SHARES[i]) - dot(log(size) + 0.5 * s / size, vec3f(1.0));
+        most = max(most, l[i]);
+    }
+    var all = 0.0;
     var mean = 0.0;
-    for (var k = 0; k < 5; k++) { mean += SHARES[k] * SIZES[k]; }
-    scene[pixel(q)] = vec4f(f.rgb * TURN, 0.0);
-    firm[pixel(q)] = state.scale * LEVELS / (mean * f.w * f.w);
+    for (var i = 0; i < 5; i++) {
+        let z = exp(l[i] - most);
+        let size = SHAPE * SIZES[i];
+        let part = size / many;
+        let known = part / (part + 2.0 * LEVELS * state.error);
+        all += z;
+        mean += z * dot((2.0 * size * (1.0 - known / many) + known * known * s) / SHAPE, vec3f(1.0));
+    }
+    firm[pixel(q)] = firmness(vec3f(0.0), mean / all, f.w);
 }
 
 fn weight(q: vec2i, trust: f32) -> vec3f {
@@ -623,8 +672,8 @@ fn noise(@builtin(local_invocation_index) i: u32) {
     }
 }
 
-// Weights of the differences for the next round: the mean of the inverse sizes
-// they may have, given the scene and its uncertainty `a`. `b` is the frame.
+// Weights of the differences for the next round, given the scene and its
+// uncertainty `a`. `b` is the frame.
 @compute @workgroup_size(8, 8)
 fn doubt(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
@@ -636,21 +685,7 @@ fn doubt(@builtin(global_invocation_id) id: vec3u) {
     var v = vec3f(0.0);
     if (q.x + 1 < n.x) { let g = scene[j + 1u].xyz - x; v += g * g; }
     if (q.y + 1 < n.y) { let g = scene[j + u32(n.x)].xyz - x; v += g * g; }
-    let s = LEVELS / (k * k) * dot(v / SHAPE, vec3f(1.0)) + gauss(a, q, vec2i(0, 1)).x;
-    var l: array<f32, 5>;
-    var most = -1e30;
-    for (var i = 0; i < 5; i++) {
-        l[i] = log(SHARES[i]) - 3.0 * log(SIZES[i]) - 0.5 * s / SIZES[i];
-        most = max(most, l[i]);
-    }
-    var all = 0.0;
-    var w = 0.0;
-    for (var i = 0; i < 5; i++) {
-        let z = exp(l[i] - most);
-        all += z;
-        w += z / SIZES[i];
-    }
-    firm[j] = state.scale * LEVELS * w / (all * k * k);
+    firm[j] = firmness(v, gauss(a, q, vec2i(0, 1)).x, k);
 }
 
 // Darkest and brightest values around, first along rows, then along columns.
