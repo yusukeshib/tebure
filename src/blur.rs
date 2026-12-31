@@ -30,7 +30,7 @@ const LEVELS: usize = 4;
 /// Estimates of the scene, each with the weights and the error from the one
 /// before, and steps towards each.
 const ROUNDS: usize = 4;
-const STEPS: usize = 8;
+const STEPS: usize = 15;
 /// Error of a frame at the start, in 8-bit levels. `CLIP` in blur.wgsl is three
 /// times this.
 const ERROR: f32 = 2.0;
