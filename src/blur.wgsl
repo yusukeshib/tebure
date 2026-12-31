@@ -469,22 +469,33 @@ fn residual(@builtin(global_invocation_id) id: vec3u) {
 }
 
 // `a` spread back along the ways: the exact reverse of `exposed`, or the search
-// for the mean does not end. Every pixel has its own way, so the ones that
-// read this place are looked for.
+// for the mean does not end. Every pixel has its own way, so the four that
+// read this place are looked for. Their ways are nearly a plane, so three give
+// the fourth. Each row of two is read at once, at the place between them that
+// gives both their weights.
 fn back(p: vec2f) -> vec4f {
-    let n = vec2i(u.size);
+    let last = u.size - 1.0;
+    let e = vec2f(1.0, 0.0);
     var v = vec4f(0.0);
     for (var k = 0; k < u.n; k++) {
-        var q = p - way(p, k).zw;
-        q = p - way(q, k).xy;
-        let j = vec2i(floor(q));
-        for (var i = 0; i < 4; i++) {
-            let h = j + vec2i(i & 1, i >> 1u);
-            if (any(h < vec2i(0)) || any(h >= n)) { continue; }
-            let at = vec2f(h);
-            let w = max(1.0 - abs(at - p + way(at, k).xy), vec2f(0.0));
-            v += w.x * w.y * textureLoad(a, h, 0);
-        }
+        let q = p - way(p, k).zw;
+        let j = floor(p - way(q, k).xy);
+        // From here to where each of them reads.
+        let m = j - p + way(j, k).xy;
+        let x = j + e.xy - p + way(j + e.xy, k).xy;
+        let y = j + e.yx - p + way(j + e.yx, k).xy;
+        let upper = max(1.0 - abs(vec4f(m, x)), vec4f(0.0));
+        let lower = max(1.0 - abs(vec4f(y, x + y - m)), vec4f(0.0));
+        // Those outside the picture do not exist.
+        let low = (j >= vec2f(0.0)) & (j <= last);
+        let high = (j + 1.0 >= vec2f(0.0)) & (j + 1.0 <= last);
+        let across = vec2<bool>(low.x, high.x);
+        let f = select(vec2f(0.0), upper.xz * upper.yw, across & vec2<bool>(low.y));
+        let g = select(vec2f(0.0), lower.xz * lower.yw, across & vec2<bool>(high.y));
+        let sums = vec2f(f.x + f.y, g.x + g.y);
+        let between = vec2f(f.y, g.y) / max(sums, vec2f(1e-9));
+        v += sums.x * look(a, j + vec2f(between.x, 0.0));
+        v += sums.y * look(a, j + vec2f(between.y, 1.0));
     }
     return v / f32(u.n);
 }
